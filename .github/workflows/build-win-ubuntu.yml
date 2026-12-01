@@ -137,11 +137,14 @@ jobs:
       - name: Configure Deskflow
         env:
           PKG_CONFIG_PATH: /opt/deskflow-deps/lib/x86_64-linux-gnu/pkgconfig:/opt/deskflow-deps/lib/pkgconfig
+          LDFLAGS: "-L/opt/deskflow-deps/lib/x86_64-linux-gnu -Wl,-rpath,/opt/deskflow-deps/lib/x86_64-linux-gnu"
+          LD_LIBRARY_PATH: /opt/deskflow-deps/lib/x86_64-linux-gnu
         run: |
           ${{ env.CMAKE_CONFIGURE }} -G Ninja \
             -DCMAKE_INSTALL_PREFIX=/usr \
             -DCMAKE_PREFIX_PATH="${{ env.Qt6_DIR }};/opt/deskflow-deps" \
             -DPACKAGE_VERSION_LABEL="${{ env.DESKFLOW_PACKAGE_VERSION }}"
+          grep -q "HAVE_LP_CLIPBOARD:INTERNAL=1" build/CMakeCache.txt
 
       - name: Build Deskflow
         run: cmake --build build --config Release -j8
