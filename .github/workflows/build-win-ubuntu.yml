@@ -52,33 +52,150 @@ jobs:
           name: package-${{ env.PACKAGE_PREFIX }}-windows-2022-x64
           path: ${{ github.workspace }}/build/deskflow[-_]*.*
 
-  linux-flatpak-x64:
-    name: flatpak-x86_64
+  ubuntu-26-04-deb:
+    name: ubuntu-26.04-resolute-deb
     runs-on: ubuntu-latest
-    timeout-minutes: 60
-    container:
-      image: ghcr.io/flathub-infra/flatpak-github-actions:kde-6.10
-      options: --privileged
+    container: ubuntu:latest
+    timeout-minutes: 20
     steps:
-      - name: Check out repository
+      - name: Install Git on Container
+        shell: bash
+        run: |
+          apt update -qqq > /dev/null && apt install -qqq git devscripts > /dev/null
+
+      - name: Fancy Checkout
         uses: sithlord48/fancy-checkout@v2
 
-      - run: git config --global protocol.file.allow always
+      - name: Install dependencies
+        uses: ./.github/actions/install-dependencies
+        with:
+          like: debian
 
       - name: Get version
         uses: ./.github/actions/get-version
 
-      - name: Build Flatpak
-        uses: flatpak/flatpak-github-actions/flatpak-builder@v6
-        with:
-          bundle: deskflow-${{ env.DESKFLOW_PACKAGE_VERSION }}-linux-x86_64.flatpak
-          manifest-path: deploy/linux/flatpak/org.deskflow.deskflow.yml
-          cache-key: flatpak-builder-x86_64-2.0
-          arch: x86_64
-          upload-artifact: false
+      - name: Configure
+        run: ${{ env.CMAKE_CONFIGURE }} -G Ninja -DCMAKE_INSTALL_PREFIX=/usr -DPACKAGE_VERSION_LABEL="${{ env.DESKFLOW_PACKAGE_VERSION }}"
 
-      - name: Upload Flatpak Artifact
+      - name: Build and Package
+        shell: bash
+        run: cmake --build build --config Release -j8 --target package
+
+      - name: Upload DEB Artifact
         uses: actions/upload-artifact@v7
         with:
-          name: package-${{ env.PACKAGE_PREFIX }}-flatpak-x86_64
-          path: ${{ github.workspace }}/deskflow[-_]*.flatpak
+          name: package-${{ env.PACKAGE_PREFIX }}-ubuntu-26.04-deb
+          path: ${{ github.workspace }}/build/deskflow[-_]*.*
+
+  ubuntu-24-04-portable:
+    name: ubuntu-24.04-noble-portable
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Fancy Checkout
+        uses: sithlord48/fancy-checkout@v2
+
+      - name: Install System Build Dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq cmake build-essential ninja-build meson pkg-config patchelf \
+            xorg-dev libx11-dev libxtst-dev libssl-dev libxkbfile-dev \
+            libxkbregistry-dev libxkbcommon-dev libei-dev libglib2.0-dev \
+            libegl1-mesa-dev libgl1-mesa-dev libvulkan-dev help2man git
+
+      - name: Install Qt 6.8.3
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: "6.8.3"
+          host: "linux"
+          target: "desktop"
+          arch: "linux_gcc_64"
+          modules: "qtwebsockets"
+          cache: true
+
+      - name: Build libportal 0.9.1 into /opt/deskflow-deps
+        run: |
+          git clone --depth 1 --branch 0.9.1 https://github.com/flatpak/libportal.git /tmp/libportal
+          meson setup /tmp/libportal/build /tmp/libportal \
+            --prefix=/opt/deskflow-deps \
+            -Ddocs=false -Dtests=false -Dintrospection=false -Dvapi=false
+          ninja -C /tmp/libportal/build
+          sudo ninja -C /tmp/libportal/build install
+
+      - name: Get version
+        uses: ./.github/actions/get-version
+
+      - name: Configure Deskflow
+        env:
+          PKG_CONFIG_PATH: /opt/deskflow-deps/lib/x86_64-linux-gnu/pkgconfig:/opt/deskflow-deps/lib/pkgconfig
+        run: |
+          ${{ env.CMAKE_CONFIGURE }} -G Ninja \
+            -DCMAKE_INSTALL_PREFIX=/usr \
+            -DCMAKE_PREFIX_PATH="${{ env.Qt6_DIR }};/opt/deskflow-deps" \
+            -DPACKAGE_VERSION_LABEL="${{ env.DESKFLOW_PACKAGE_VERSION }}"
+
+      - name: Build Deskflow
+        run: cmake --build build --config Release -j8
+
+      - name: Assemble Self-Contained Portable Bundle
+        run: |
+          BUNDLE="deskflow-${{ env.DESKFLOW_PACKAGE_VERSION }}-ubuntu-24.04-x86_64-portable"
+          mkdir -p "${BUNDLE}/bin" "${BUNDLE}/lib" "${BUNDLE}/qt-plugins"
+
+          cp build/bin/deskflow build/bin/deskflow-core build/bin/deskflow-daemon "${BUNDLE}/bin/"
+
+          # Bundle Qt6 libraries and plugins
+          QT_LIB="${{ env.Qt6_DIR }}/lib"
+          QT_PLUGINS="${{ env.Qt6_DIR }}/plugins"
+          cp -a "${QT_LIB}"/libQt6*.so* "${BUNDLE}/lib/" 2>/dev/null || true
+          cp -a "${QT_LIB}"/libicu*.so* "${BUNDLE}/lib/" 2>/dev/null || true
+          for dir in platforms platformthemes tls imageformats wayland-shell-integration wayland-decoration-client wayland-graphics-integration-client xcbglintegrations; do
+            if [ -d "${QT_PLUGINS}/${dir}" ]; then
+              cp -a "${QT_PLUGINS}/${dir}" "${BUNDLE}/qt-plugins/"
+            fi
+          done
+
+          # Bundle libportal 0.9.1
+          cp -a /opt/deskflow-deps/lib*/libportal*.so* "${BUNDLE}/lib/" 2>/dev/null || true
+          cp -a /opt/deskflow-deps/lib/*/libportal*.so* "${BUNDLE}/lib/" 2>/dev/null || true
+
+          # Set RPATH so binaries and bundled libs resolve relative to $ORIGIN
+          for bin in "${BUNDLE}/bin/"*; do
+            patchelf --set-rpath '$ORIGIN/../lib' "$bin"
+          done
+          for so in "${BUNDLE}/lib/"*.so*; do
+            if [ -f "$so" ] && [ ! -L "$so" ]; then
+              patchelf --set-rpath '$ORIGIN' "$so" 2>/dev/null || true
+            fi
+          done
+
+          cat << 'EOF' > "${BUNDLE}/run-deskflow.sh"
+          #!/usr/bin/env bash
+          set -e
+          DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+          export LD_LIBRARY_PATH="${DIR}/lib:${LD_LIBRARY_PATH:-}"
+          export QT_PLUGIN_PATH="${DIR}/qt-plugins"
+          export PATH="${DIR}/bin:${PATH}"
+          exec "${DIR}/bin/deskflow" "$@"
+          EOF
+          chmod +x "${BUNDLE}/run-deskflow.sh"
+
+          cat << 'EOF' > "${BUNDLE}/run-deskflow-core.sh"
+          #!/usr/bin/env bash
+          set -e
+          DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+          export LD_LIBRARY_PATH="${DIR}/lib:${LD_LIBRARY_PATH:-}"
+          export QT_PLUGIN_PATH="${DIR}/qt-plugins"
+          export PATH="${DIR}/bin:${PATH}"
+          exec "${DIR}/bin/deskflow-core" "$@"
+          EOF
+          chmod +x "${BUNDLE}/run-deskflow-core.sh"
+
+          tar -czf "${BUNDLE}.tar.gz" "${BUNDLE}"
+          ls -lh "${BUNDLE}.tar.gz"
+
+      - name: Upload Portable Artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: package-${{ env.PACKAGE_PREFIX }}-ubuntu-24.04-portable
+          path: ${{ github.workspace }}/deskflow-*-ubuntu-24.04-x86_64-portable.tar.gz
