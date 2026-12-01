@@ -5,7 +5,12 @@ use windows::Win32::Graphics::Gdi::{
     SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CAPTUREBLT, DIB_RGB_COLORS, HBITMAP,
     HDC, HGDIOBJ, SRCCOPY,
 };
-use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsWindow};
+use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsWindow, IsWindowVisible};
+
+pub enum CaptureError {
+    WindowClosed,
+    Other(String),
+}
 
 pub struct WindowCapturer {
     hwnd: HWND,
@@ -107,15 +112,18 @@ impl WindowCapturer {
     }
 
     /// Captures the DWM-composited region on the virtual monitor where the target window lives.
-    /// Returns `(width, height, bgra_slice)`.
-    pub fn capture_bgra(&mut self, out: &mut Vec<u8>) -> Result<(u16, u16), String> {
+    /// Detects window closure/hide so the Linux proxy window closes immediately.
+    pub fn capture_bgra(&mut self, out: &mut Vec<u8>) -> Result<(u16, u16), CaptureError> {
         let mut src_x = self.fallback_x;
         let mut src_y = self.fallback_y;
         let mut w = self.width;
         let mut h = self.height;
 
         unsafe {
-            if !self.hwnd.is_invalid() && IsWindow(self.hwnd).as_bool() {
+            if !self.hwnd.is_invalid() {
+                if !IsWindow(self.hwnd).as_bool() || !IsWindowVisible(self.hwnd).as_bool() {
+                    return Err(CaptureError::WindowClosed);
+                }
                 let mut rect = RECT::default();
                 if GetWindowRect(self.hwnd, &mut rect).is_ok() {
                     let rw = (rect.right - rect.left).max(1) as u32;
@@ -130,12 +138,12 @@ impl WindowCapturer {
             }
         }
 
-        self.ensure_surface(w, h)?;
+        self.ensure_surface(w, h).map_err(CaptureError::Other)?;
 
         unsafe {
             let screen_dc = GetDC(HWND::default());
             if screen_dc.is_invalid() {
-                return Err("GetDC(nullptr) failed during capture".to_string());
+                return Err(CaptureError::Other("GetDC(nullptr) failed during capture".to_string()));
             }
             let res = BitBlt(
                 self.mem_dc,
@@ -150,7 +158,7 @@ impl WindowCapturer {
             );
             let _ = ReleaseDC(HWND::default(), screen_dc);
             if let Err(e) = res {
-                return Err(format!("BitBlt failed: {e}"));
+                return Err(CaptureError::Other(format!("BitBlt failed: {e}")));
             }
 
             let byte_len = (w as usize) * (h as usize) * 4;

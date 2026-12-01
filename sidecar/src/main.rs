@@ -9,13 +9,26 @@ mod server;
 mod client;
 
 fn print_usage() {
-    eprintln!("deskflow-window-sidecar v0.2.0");
+    eprintln!("deskflow-window-sidecar v0.2.1");
     eprintln!("Usage:");
     eprintln!("  Windows server mode: deskflow-window-sidecar --mode server [--control 127.0.0.1:24810] [--stream 0.0.0.0:24820]");
     eprintln!("  Ubuntu client mode:  deskflow-window-sidecar --mode client [--control 127.0.0.1:24811]");
 }
 
+#[cfg(windows)]
+fn enable_dpi_awareness() {
+    use windows::Win32::UI::HiDpi::{
+        SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+    };
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+}
+
 fn main() {
+    #[cfg(windows)]
+    enable_dpi_awareness();
+
     let args: Vec<String> = std::env::args().collect();
     let mut mode: Option<String> = None;
     let mut control_addr: Option<String> = None;

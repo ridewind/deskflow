@@ -36,6 +36,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <thread>
 
 using namespace deskflow::server;
 
@@ -374,11 +375,27 @@ void Server::handleWindowInput(uint32_t transferId, const std::string &inputJson
     return;
   }
 
+  if (inputJson.find("\"restore_window\"") != std::string::npos) {
+    const uint64_t hwnd = it->second.hwnd;
+    m_primaryClient->restoreWindowFromVirtualMonitor(hwnd);
+    const std::string stopReq =
+        std::string("{\"cmd\":\"stop_stream\",\"transferId\":") + std::to_string(transferId) + "}";
+    std::thread([stopReq]() {
+      std::string reply;
+      deskflow::WindowSidecarClient::sendCommandAndReadReply(24810, stopReq, reply, 150);
+    }).detach();
+    m_transferredWindows.erase(it);
+    LOG_INFO("restored window back to primary monitor transferId=%u hwnd=0x%llx", transferId, static_cast<unsigned long long>(hwnd));
+    return;
+  }
+
   if (inputJson.find("\"window_closed\"") != std::string::npos) {
     const std::string stopReq =
         std::string("{\"cmd\":\"stop_stream\",\"transferId\":") + std::to_string(transferId) + "}";
-    std::string reply;
-    deskflow::WindowSidecarClient::sendCommandAndReadReply(24810, stopReq, reply, 150);
+    std::thread([stopReq]() {
+      std::string reply;
+      deskflow::WindowSidecarClient::sendCommandAndReadReply(24810, stopReq, reply, 150);
+    }).detach();
     m_transferredWindows.erase(it);
     LOG_INFO("stopped stream for closed proxy window transferId=%u", transferId);
     return;
@@ -1734,19 +1751,21 @@ bool Server::onMouseMovePrimary(int32_t x, int32_t y)
         const uint32_t transferId = m_nextWindowTransferId++;
         const uint32_t flags = movedToVirtual ? 0x2u : 0x1u;
 
-        // Notify local Windows Rust sidecar on 127.0.0.1:24810 to start streaming this window
+        // Notify local Windows Rust sidecar asynchronously so edge switching never stalls
         uint16_t streamPort = 24820;
         const std::string sidecarReq =
             std::string("{\"cmd\":\"start_stream\",\"transferId\":") + std::to_string(transferId) +
             ",\"hwnd\":" + std::to_string(dragInfo.hwnd) + ",\"x\":" + std::to_string(vx) +
             ",\"y\":" + std::to_string(vy) + ",\"w\":" + std::to_string(vw) +
             ",\"h\":" + std::to_string(vh) + ",\"dpi\":" + std::to_string(dragInfo.dpi) + "}";
-        std::string sidecarReply;
-        if (deskflow::WindowSidecarClient::sendCommandAndReadReply(24810, sidecarReq, sidecarReply, 250)) {
-          LOG_INFO("windows sidecar start_stream reply: %s", sidecarReply.c_str());
-        } else {
-          LOG_WARN("windows sidecar not reachable on 127.0.0.1:24810 (continuing with signaling only)");
-        }
+        std::thread([sidecarReq]() {
+          std::string sidecarReply;
+          if (deskflow::WindowSidecarClient::sendCommandAndReadReply(24810, sidecarReq, sidecarReply, 150)) {
+            LOG_INFO("windows sidecar start_stream reply: %s", sidecarReply.c_str());
+          } else {
+            LOG_WARN("windows sidecar not reachable on 127.0.0.1:24810 (continuing with signaling only)");
+          }
+        }).detach();
 
         m_transferredWindows[transferId] = TransferredWindow{dragInfo.hwnd, vx, vy, vw, vh};
 

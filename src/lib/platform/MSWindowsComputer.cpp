@@ -777,6 +777,51 @@ bool MSWindowsComputer::moveWindowToVirtualMonitor(
   return true;
 }
 
+bool MSWindowsComputer::restoreWindowFromVirtualMonitor(uint64_t hwndValue)
+{
+  if (!m_isPrimary) {
+    return false;
+  }
+
+  HWND target = reinterpret_cast<HWND>(static_cast<uintptr_t>(hwndValue));
+  if (target == nullptr || !IsWindow(target)) {
+    m_transferredOrigRects.erase(hwndValue);
+    return false;
+  }
+
+  RECT origRect{};
+  auto it = m_transferredOrigRects.find(hwndValue);
+  if (it != m_transferredOrigRects.end()) {
+    origRect = it->second;
+    m_transferredOrigRects.erase(it);
+  } else {
+    RECT cur{};
+    GetWindowRect(target, &cur);
+    const int32_t w = (std::max)(static_cast<int32_t>(cur.right - cur.left), 400);
+    const int32_t h = (std::max)(static_cast<int32_t>(cur.bottom - cur.top), 300);
+    origRect.left = m_x + (std::max)((m_w - w) / 2, 40);
+    origRect.top = m_y + (std::max)((m_h - h) / 2, 40);
+    origRect.right = origRect.left + w;
+    origRect.bottom = origRect.top + h;
+  }
+
+  const int32_t w = (std::max)(static_cast<int32_t>(origRect.right - origRect.left), 200);
+  const int32_t h = (std::max)(static_cast<int32_t>(origRect.bottom - origRect.top), 150);
+  // Clamp restored position cleanly inside physical monitor bounds.
+  const int32_t rx = (std::max)(m_x + 20, (std::min)(static_cast<int32_t>(origRect.left), m_x + m_w - 200));
+  const int32_t ry = (std::max)(m_y + 20, (std::min)(static_cast<int32_t>(origRect.top), m_y + m_h - 150));
+
+  ShowWindow(target, SW_SHOWNORMAL);
+  SetWindowPos(target, HWND_TOP, rx, ry, w, h, SWP_SHOWWINDOW);
+  SetForegroundWindow(target);
+
+  LOG_INFO(
+      "restored window hwnd=0x%llx back to physical monitor rect=%d,%d %dx%d",
+      static_cast<unsigned long long>(hwndValue), rx, ry, w, h
+  );
+  return true;
+}
+
 bool MSWindowsComputer::injectWindowInput(
     uint64_t hwndValue, int32_t winX, int32_t winY, const std::string &inputJson
 )

@@ -86,6 +86,11 @@ bool PrimaryClient::moveWindowToVirtualMonitor(
   return m_computer->moveWindowToVirtualMonitor(hwnd, outX, outY, outW, outH);
 }
 
+bool PrimaryClient::restoreWindowFromVirtualMonitor(uint64_t hwnd)
+{
+  return m_computer->restoreWindowFromVirtualMonitor(hwnd);
+}
+
 bool PrimaryClient::injectWindowInput(uint64_t hwnd, int32_t winX, int32_t winY, const std::string &inputJson)
 {
   return m_computer->injectWindowInput(hwnd, winX, winY, inputJson);

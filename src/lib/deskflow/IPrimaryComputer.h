@@ -201,6 +201,13 @@ public:
     return false;
   }
 
+  //! Restore a previously transferred window back to its original physical monitor rect
+  virtual bool restoreWindowFromVirtualMonitor(uint64_t hwnd)
+  {
+    (void)hwnd;
+    return false;
+  }
+
   //! Inject reverse mouse/keyboard input into a transferred window with anti-loop magic tag
   virtual bool injectWindowInput(uint64_t hwnd, int32_t winX, int32_t winY, const std::string &inputJson)
   {

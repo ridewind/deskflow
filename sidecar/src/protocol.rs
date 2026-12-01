@@ -4,9 +4,10 @@ use std::io::{self, Read, Write};
 pub const DEFAULT_SERVER_CONTROL_ADDR: &str = "127.0.0.1:24810";
 pub const DEFAULT_SERVER_STREAM_ADDR: &str = "0.0.0.0:24820";
 pub const DEFAULT_CLIENT_CONTROL_ADDR: &str = "127.0.0.1:24811";
-pub const DEFAULT_STREAM_PORT: u16 = 24820;
 
 pub const FRAME_MAGIC: [u8; 4] = *b"DFRM";
+pub const FRAME_FLAG_KEYFRAME: u16 = 0x0001;
+pub const FRAME_FLAG_CLOSED: u16 = 0x0002;
 pub const TILE_SIZE: usize = 64;
 
 #[derive(Debug, Deserialize)]
@@ -93,6 +94,10 @@ pub enum ClientInputEvent {
         vk: u16,
         down: bool,
     },
+    RestoreWindow {
+        #[serde(rename = "transferId")]
+        transfer_id: u32,
+    },
     WindowClosed {
         #[serde(rename = "transferId")]
         transfer_id: u32,
@@ -143,6 +148,7 @@ pub fn write_frame<W: Write>(
 pub struct DecodedFrame {
     pub width: u16,
     pub height: u16,
+    pub flags: u16,
     pub tiles: Vec<(u16, u16, u16, u16, Vec<u8>)>,
 }
 
@@ -156,6 +162,7 @@ pub fn read_frame<R: Read>(reader: &mut R) -> io::Result<DecodedFrame> {
     let width = u16::from_le_bytes([header[4], header[5]]);
     let height = u16::from_le_bytes([header[6], header[7]]);
     let tile_count = u16::from_le_bytes([header[8], header[9]]) as usize;
+    let flags = u16::from_le_bytes([header[10], header[11]]);
     let mut tiles = Vec::with_capacity(tile_count);
 
     for _ in 0..tile_count {
@@ -175,5 +182,10 @@ pub fn read_frame<R: Read>(reader: &mut R) -> io::Result<DecodedFrame> {
         tiles.push((tx, ty, tw, th, bgra));
     }
 
-    Ok(DecodedFrame { width, height, tiles })
+    Ok(DecodedFrame {
+        width,
+        height,
+        flags,
+        tiles,
+    })
 }

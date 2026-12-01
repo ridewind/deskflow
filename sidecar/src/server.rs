@@ -1,6 +1,7 @@
-use crate::capture_win::WindowCapturer;
+use crate::capture_win::{CaptureError, WindowCapturer};
 use crate::protocol::{
-    write_frame, DirtyTile, ServerControlRequest, ServerControlResponse, TILE_SIZE,
+    write_frame, DirtyTile, ServerControlRequest, ServerControlResponse, FRAME_FLAG_CLOSED,
+    FRAME_FLAG_KEYFRAME, TILE_SIZE,
 };
 use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -154,10 +155,18 @@ fn handle_stream_client(mut stream: TcpStream, sessions: SessionMap) -> io::Resu
     stream.read_exact(&mut id_buf)?;
     let transfer_id = u32::from_le_bytes(id_buf);
 
-    let session = {
-        let map = sessions.lock().unwrap();
-        map.get(&transfer_id).cloned()
-    };
+    // Wait briefly in case the async start_stream IPC arrives a few milliseconds after TCP connect.
+    let mut session = None;
+    for _ in 0..25 {
+        {
+            let map = sessions.lock().unwrap();
+            if let Some(s) = map.get(&transfer_id) {
+                session = Some(s.clone());
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
 
     let Some(session) = session else {
         return Err(io::Error::new(
@@ -187,7 +196,13 @@ fn handle_stream_client(mut stream: TcpStream, sessions: SessionMap) -> io::Resu
         let t0 = Instant::now();
         let (w, h) = match capturer.capture_bgra(&mut curr_frame) {
             Ok(dims) => dims,
-            Err(e) => {
+            Err(CaptureError::WindowClosed) => {
+                eprintln!("[sidecar-server] window closed/hidden id={transfer_id}, notifying client");
+                let _ = write_frame(&mut stream, 0, 0, FRAME_FLAG_CLOSED, &[]);
+                sessions.lock().unwrap().remove(&transfer_id);
+                return Ok(());
+            }
+            Err(CaptureError::Other(e)) => {
                 eprintln!("[sidecar-server] capture error id={transfer_id}: {e}");
                 thread::sleep(Duration::from_millis(50));
                 continue;
@@ -240,7 +255,7 @@ fn handle_stream_client(mut stream: TcpStream, sessions: SessionMap) -> io::Resu
         }
 
         if !dirty_tiles.is_empty() {
-            let flags = if is_keyframe { 1u16 } else { 0u16 };
+            let flags = if is_keyframe { FRAME_FLAG_KEYFRAME } else { 0u16 };
             write_frame(&mut stream, w, h, flags, &dirty_tiles)?;
             prev_frame.clear();
             prev_frame.extend_from_slice(&curr_frame);
@@ -254,5 +269,6 @@ fn handle_stream_client(mut stream: TcpStream, sessions: SessionMap) -> io::Resu
         }
     }
 
+    let _ = write_frame(&mut stream, 0, 0, FRAME_FLAG_CLOSED, &[]);
     Ok(())
 }

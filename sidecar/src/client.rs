@@ -1,4 +1,4 @@
-use crate::protocol::{read_frame, ClientControlRequest, ClientInputEvent};
+use crate::protocol::{read_frame, ClientControlRequest, ClientInputEvent, FRAME_FLAG_CLOSED};
 use softbuffer::{Context, Surface};
 use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Write};
@@ -10,11 +10,16 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 use winit::application::ApplicationHandler;
-use winit::dpi::{LogicalSize, PhysicalPosition};
+use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
-use winit::keyboard::{KeyCode, PhysicalKey};
+use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::window::{Window, WindowAttributes, WindowId};
+
+// Top titlebar region intercepted locally for Ubuntu-side window dragging (avoiding Windows window flying off).
+const TITLEBAR_DRAG_HEIGHT: i32 = 34;
+// Keep top-right window control buttons (minimize/maximize/close) passed through to Windows.
+const TITLEBAR_RIGHT_CONTROLS_WIDTH: i32 = 150;
 
 #[derive(Debug)]
 enum UserEvent {
@@ -51,6 +56,10 @@ struct ProxyWindowState {
     cursor_x: i32,
     cursor_y: i32,
     last_move_sent: Instant,
+    last_titlebar_click: Option<Instant>,
+    modifiers: ModifiersState,
+    has_moved_away_from_left: bool,
+    suppress_next_left_up: bool,
 }
 
 struct ClientApp {
@@ -78,8 +87,15 @@ impl ClientApp {
         if let Some(win_id) = self.id_by_transfer.remove(&transfer_id) {
             if let Some(state) = self.windows_by_id.remove(&win_id) {
                 state.stop.store(true, Ordering::Relaxed);
+                eprintln!("[sidecar-client] closed proxy window id={transfer_id}");
             }
         }
+    }
+
+    fn request_restore(&mut self, transfer_id: u32) {
+        eprintln!("[sidecar-client] restoring window id={transfer_id} back to Windows");
+        self.emit_input(ClientInputEvent::RestoreWindow { transfer_id });
+        self.close_transfer(transfer_id);
     }
 
     fn redraw_window(&mut self, win_id: WindowId) {
@@ -92,6 +108,13 @@ impl ClientApp {
         if w == 0 || h == 0 || fb.pixels_xrgb.len() != (w as usize) * (h as usize) {
             return;
         }
+
+        // Keep physical inner size 1:1 with captured frame to avoid blurry compositor rescaling.
+        let current_size = state.window.inner_size();
+        if current_size.width != w || current_size.height != h {
+            let _ = state.window.request_inner_size(PhysicalSize::new(w, h));
+        }
+
         let (Some(nw), Some(nh)) = (NonZeroU32::new(w), NonZeroU32::new(h)) else {
             return;
         };
@@ -125,12 +148,13 @@ impl ApplicationHandler<UserEvent> for ClientApp {
 
                 let width = w.max(64);
                 let height = h.max(64);
-                let pos_x = entry_x.max(0);
-                let pos_y = (entry_y - (height as i32 / 2)).max(0);
+                // Place slightly inset from x=0 so X11 left-edge restore doesn't immediately trigger on open.
+                let pos_x = entry_x.max(24);
+                let pos_y = (entry_y - (height as i32 / 2)).max(24);
 
                 let attrs = WindowAttributes::default()
                     .with_title(format!("{title} [Deskflow]"))
-                    .with_inner_size(LogicalSize::new(width as f64, height as f64))
+                    .with_inner_size(PhysicalSize::new(width, height))
                     .with_position(PhysicalPosition::new(pos_x, pos_y))
                     .with_decorations(false)
                     .with_resizable(false);
@@ -178,6 +202,10 @@ impl ApplicationHandler<UserEvent> for ClientApp {
                         cursor_x: 0,
                         cursor_y: 0,
                         last_move_sent: Instant::now(),
+                        last_titlebar_click: None,
+                        modifiers: ModifiersState::empty(),
+                        has_moved_away_from_left: false,
+                        suppress_next_left_up: false,
                     },
                 );
 
@@ -189,7 +217,7 @@ impl ApplicationHandler<UserEvent> for ClientApp {
 
                 self.redraw_window(win_id);
                 eprintln!(
-                    "[sidecar-client] opened borderless proxy window id={transfer_id} {width}x{height} -> {host}:{port}"
+                    "[sidecar-client] opened 1:1 physical proxy window id={transfer_id} {width}x{height} -> {host}:{port}"
                 );
             }
             UserEvent::CloseWindow { transfer_id } => {
@@ -222,12 +250,44 @@ impl ApplicationHandler<UserEvent> for ClientApp {
                     self.close_transfer(tid);
                 }
             }
+            WindowEvent::ModifiersChanged(new_mods) => {
+                if let Some(state) = self.windows_by_id.get_mut(&window_id) {
+                    state.modifiers = new_mods.state();
+                }
+            }
+            WindowEvent::Moved(pos) => {
+                let mut restore_tid = None;
+                if let Some(state) = self.windows_by_id.get_mut(&window_id) {
+                    if pos.x > 20 {
+                        state.has_moved_away_from_left = true;
+                    } else if pos.x <= 2 && state.has_moved_away_from_left {
+                        restore_tid = Some(state.transfer_id);
+                    }
+                }
+                if let Some(tid) = restore_tid {
+                    self.request_restore(tid);
+                }
+            }
             WindowEvent::CursorMoved { position, .. } => {
                 let mut to_emit = None;
                 if let Some(state) = self.windows_by_id.get_mut(&window_id) {
-                    state.cursor_x = position.x.round() as i32;
-                    state.cursor_y = position.y.round() as i32;
-                    // Coalesce high-frequency mouse moves to ~120Hz to keep reverse IPC snappy.
+                    let win_size = state.window.inner_size();
+                    let fb = state.framebuffer.lock().unwrap();
+                    let mapped_x = if win_size.width > 0 && fb.width > 0 {
+                        (position.x * (fb.width as f64) / (win_size.width as f64)).round() as i32
+                    } else {
+                        position.x.round() as i32
+                    };
+                    let mapped_y = if win_size.height > 0 && fb.height > 0 {
+                        (position.y * (fb.height as f64) / (win_size.height as f64)).round() as i32
+                    } else {
+                        position.y.round() as i32
+                    };
+                    drop(fb);
+
+                    state.cursor_x = mapped_x;
+                    state.cursor_y = mapped_y;
+
                     if state.last_move_sent.elapsed() >= Duration::from_millis(8) {
                         state.last_move_sent = Instant::now();
                         to_emit = Some(ClientInputEvent::MouseMove {
@@ -246,6 +306,54 @@ impl ApplicationHandler<UserEvent> for ClientApp {
                 button,
                 ..
             } => {
+                // Intercept titlebar left-drag (or Alt+left-drag) locally so the Ubuntu proxy window moves
+                // cleanly instead of sending titlebar drag to Windows and making the Windows window fly off!
+                if button == MouseButton::Left {
+                    let mut restore_tid = None;
+                    let mut handled_locally = false;
+
+                    if let Some(state) = self.windows_by_id.get_mut(&window_id) {
+                        let fb_w = state.framebuffer.lock().unwrap().width as i32;
+                        let in_titlebar_drag_zone = state.cursor_y >= 0
+                            && state.cursor_y < TITLEBAR_DRAG_HEIGHT
+                            && state.cursor_x < (fb_w - TITLEBAR_RIGHT_CONTROLS_WIDTH).max(80);
+                        let alt_held = state.modifiers.alt_key();
+
+                        if btn_state == ElementState::Pressed && (in_titlebar_drag_zone || alt_held)
+                        {
+                            handled_locally = true;
+                            state.suppress_next_left_up = true;
+
+                            // Double-click titlebar restores the window back to Windows (universal X11 + Wayland).
+                            let now = Instant::now();
+                            if in_titlebar_drag_zone
+                                && state
+                                    .last_titlebar_click
+                                    .map(|t| now.duration_since(t) <= Duration::from_millis(350))
+                                    .unwrap_or(false)
+                            {
+                                state.last_titlebar_click = None;
+                                restore_tid = Some(state.transfer_id);
+                            } else {
+                                state.last_titlebar_click = Some(now);
+                                let _ = state.window.drag_window();
+                            }
+                        } else if btn_state == ElementState::Released && state.suppress_next_left_up
+                        {
+                            state.suppress_next_left_up = false;
+                            handled_locally = true;
+                        }
+                    }
+
+                    if let Some(tid) = restore_tid {
+                        self.request_restore(tid);
+                        return;
+                    }
+                    if handled_locally {
+                        return;
+                    }
+                }
+
                 let btn_id = match button {
                     MouseButton::Left => 1,
                     MouseButton::Middle => 2,
@@ -283,6 +391,21 @@ impl ApplicationHandler<UserEvent> for ClientApp {
             }
             WindowEvent::KeyboardInput { event: key_ev, .. } => {
                 if let PhysicalKey::Code(code) = key_ev.physical_key {
+                    // Shortcut Ctrl+Shift+Left restores the proxy window back to Windows on both Wayland & X11.
+                    if key_ev.state == ElementState::Pressed && code == KeyCode::ArrowLeft {
+                        let restore_tid = self.windows_by_id.get(&window_id).and_then(|s| {
+                            if s.modifiers.control_key() && s.modifiers.shift_key() {
+                                Some(s.transfer_id)
+                            } else {
+                                None
+                            }
+                        });
+                        if let Some(tid) = restore_tid {
+                            self.request_restore(tid);
+                            return;
+                        }
+                    }
+
                     if let Some(vk) = keycode_to_win_vk(code) {
                         if let Some(state) = self.windows_by_id.get(&window_id) {
                             self.emit_input(ClientInputEvent::Key {
@@ -306,16 +429,29 @@ fn stream_receiver_loop(
     stop: Arc<AtomicBool>,
     proxy: EventLoopProxy<UserEvent>,
 ) {
-    let mut stream = match TcpStream::connect(addr) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("[sidecar-client] failed to connect to {addr}: {e}");
-            return;
+    let mut stream_opt = None;
+    for attempt in 0..10 {
+        match TcpStream::connect(addr) {
+            Ok(s) => {
+                stream_opt = Some(s);
+                break;
+            }
+            Err(e) => {
+                if attempt == 9 {
+                    eprintln!("[sidecar-client] failed to connect to {addr}: {e}");
+                    let _ = proxy.send_event(UserEvent::CloseWindow { transfer_id });
+                    return;
+                }
+                thread::sleep(Duration::from_millis(30));
+            }
         }
-    };
+    }
+
+    let mut stream = stream_opt.unwrap();
     let _ = stream.set_nodelay(true);
     if let Err(e) = stream.write_all(&transfer_id.to_le_bytes()) {
         eprintln!("[sidecar-client] failed to send transferId handshake: {e}");
+        let _ = proxy.send_event(UserEvent::CloseWindow { transfer_id });
         return;
     }
 
@@ -325,10 +461,17 @@ fn stream_receiver_loop(
             Err(e) => {
                 if !stop.load(Ordering::Relaxed) {
                     eprintln!("[sidecar-client] stream ended id={transfer_id}: {e}");
+                    let _ = proxy.send_event(UserEvent::CloseWindow { transfer_id });
                 }
                 break;
             }
         };
+
+        if (frame.flags & FRAME_FLAG_CLOSED) != 0 {
+            eprintln!("[sidecar-client] received remote window closed flag id={transfer_id}");
+            let _ = proxy.send_event(UserEvent::CloseWindow { transfer_id });
+            break;
+        }
 
         {
             let mut guard = fb.lock().unwrap();

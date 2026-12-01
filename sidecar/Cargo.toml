@@ -1,6 +1,6 @@
 [package]
 name = "deskflow-window-sidecar"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 description = "Low-latency window capture/streaming and borderless proxy window sidecar for Deskflow"
 
@@ -17,6 +17,7 @@ windows = { version = "0.58", features = [
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
+    "Win32_UI_HiDpi",
     "Win32_UI_WindowsAndMessaging",
 ] }
 
