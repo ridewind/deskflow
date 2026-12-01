@@ -15,7 +15,7 @@
 
 namespace deskflow {
 
-//! Lightweight loopback (127.0.0.1) JSON-Lines TCP client for Deskflow <-> Rust Sidecar IPC
+//! Lightweight loopback (127.0.0.1) JSON-Lines TCP client + managed process helper for Deskflow <-> Rust Sidecar IPC
 class WindowSidecarClient
 {
 public:
@@ -26,6 +26,12 @@ public:
 
   WindowSidecarClient(const WindowSidecarClient &) = delete;
   WindowSidecarClient &operator=(const WindowSidecarClient &) = delete;
+
+  //! Ensure bundled deskflow-window-sidecar(.exe) is running if controlPort is not yet listening
+  static bool ensureSidecarRunning(bool serverMode, uint16_t controlPort);
+
+  //! Terminate any sidecar child process spawned by ensureSidecarRunning()
+  static void stopManagedSidecar();
 
   //! One-shot request/response on 127.0.0.1:\p port (used by Windows Server -> Sidecar server)
   static bool sendCommandAndReadReply(

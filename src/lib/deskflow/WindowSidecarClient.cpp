@@ -8,24 +8,36 @@
 
 #include "base/Log.h"
 
+#include <chrono>
 #include <cstring>
+#include <filesystem>
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <Windows.h>
 #else
 #include <arpa/inet.h>
+#include <csignal>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <sys/socket.h>
 #include <sys/time.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #endif
 
 namespace deskflow {
 
 namespace {
+
+std::mutex g_sidecarProcMutex;
+#ifdef _WIN32
+HANDLE g_managedSidecarProcess = nullptr;
+#else
+pid_t g_managedSidecarPid = -1;
+#endif
 
 void closeSocketFd(intptr_t fd)
 {
@@ -88,6 +100,16 @@ intptr_t connectLoopback(uint16_t port, int timeoutMs)
 #endif
 }
 
+bool isPortListening(uint16_t port)
+{
+  intptr_t fd = connectLoopback(port, 40);
+  if (fd >= 0) {
+    closeSocketFd(fd);
+    return true;
+  }
+  return false;
+}
+
 bool sendAll(intptr_t fd, const std::string &payload)
 {
   size_t total = 0;
@@ -108,6 +130,126 @@ bool sendAll(intptr_t fd, const std::string &payload)
 }
 
 } // namespace
+
+bool WindowSidecarClient::ensureSidecarRunning(bool serverMode, uint16_t controlPort)
+{
+  if (isPortListening(controlPort)) {
+    return true;
+  }
+
+  std::lock_guard<std::mutex> lock(g_sidecarProcMutex);
+  if (isPortListening(controlPort)) {
+    return true;
+  }
+
+#ifdef _WIN32
+  if (g_managedSidecarProcess != nullptr) {
+    DWORD exitCode = 0;
+    if (GetExitCodeProcess(g_managedSidecarProcess, &exitCode) && exitCode == STILL_ACTIVE) {
+      return true;
+    }
+    CloseHandle(g_managedSidecarProcess);
+    g_managedSidecarProcess = nullptr;
+  }
+
+  wchar_t exePathBuf[MAX_PATH] = {};
+  if (GetModuleFileNameW(nullptr, exePathBuf, MAX_PATH) == 0) {
+    return false;
+  }
+
+  std::filesystem::path dir = std::filesystem::path(exePathBuf).parent_path();
+  std::filesystem::path sidecarExe = dir / L"deskflow-window-sidecar.exe";
+  if (!std::filesystem::exists(sidecarExe)) {
+    return false;
+  }
+
+  std::wstring cmdLine = L"\"" + sidecarExe.wstring() + L"\" --mode " + (serverMode ? L"server" : L"client");
+  STARTUPINFOW si{};
+  si.cb = sizeof(si);
+  PROCESS_INFORMATION pi{};
+  if (!CreateProcessW(
+          sidecarExe.c_str(), cmdLine.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, dir.c_str(), &si, &pi
+      )) {
+    LOG_WARN("failed to auto-start windows sidecar: error=%lu", GetLastError());
+    return false;
+  }
+
+  CloseHandle(pi.hThread);
+  g_managedSidecarProcess = pi.hProcess;
+  LOG_INFO("auto-started bundled sidecar silently (pid=%lu)", pi.dwProcessId);
+#else
+  if (g_managedSidecarPid > 0) {
+    int status = 0;
+    if (waitpid(g_managedSidecarPid, &status, WNOHANG) == 0) {
+      return true;
+    }
+    g_managedSidecarPid = -1;
+  }
+
+  char exePathBuf[4096] = {};
+  const ssize_t len = ::readlink("/proc/self/exe", exePathBuf, sizeof(exePathBuf) - 1);
+  if (len <= 0) {
+    return false;
+  }
+  exePathBuf[len] = '\0';
+
+  std::filesystem::path dir = std::filesystem::path(exePathBuf).parent_path();
+  std::filesystem::path sidecarBin = dir / "deskflow-window-sidecar";
+  if (!std::filesystem::exists(sidecarBin)) {
+    return false;
+  }
+
+  const pid_t pid = ::fork();
+  if (pid < 0) {
+    LOG_WARN("failed to fork for linux sidecar");
+    return false;
+  }
+  if (pid == 0) {
+    std::string binStr = sidecarBin.string();
+    std::string modeArg = serverMode ? "server" : "client";
+    char *const argv[] = {
+        const_cast<char *>(binStr.c_str()),
+        const_cast<char *>("--mode"),
+        const_cast<char *>(modeArg.c_str()),
+        nullptr,
+    };
+    ::execv(binStr.c_str(), argv);
+    ::_exit(127);
+  }
+
+  g_managedSidecarPid = pid;
+  LOG_INFO("auto-started bundled linux sidecar (pid=%d)", static_cast<int>(pid));
+#endif
+
+  for (int i = 0; i < 15; ++i) {
+    if (isPortListening(controlPort)) {
+      return true;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+  return isPortListening(controlPort);
+}
+
+void WindowSidecarClient::stopManagedSidecar()
+{
+  std::lock_guard<std::mutex> lock(g_sidecarProcMutex);
+#ifdef _WIN32
+  if (g_managedSidecarProcess != nullptr) {
+    TerminateProcess(g_managedSidecarProcess, 0);
+    CloseHandle(g_managedSidecarProcess);
+    g_managedSidecarProcess = nullptr;
+    LOG_INFO("stopped managed windows sidecar");
+  }
+#else
+  if (g_managedSidecarPid > 0) {
+    ::kill(g_managedSidecarPid, SIGTERM);
+    int status = 0;
+    ::waitpid(g_managedSidecarPid, &status, WNOHANG);
+    g_managedSidecarPid = -1;
+    LOG_INFO("stopped managed linux sidecar");
+  }
+#endif
+}
 
 WindowSidecarClient::~WindowSidecarClient()
 {

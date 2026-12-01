@@ -1,4 +1,4 @@
-use crate::capture_win::{CaptureError, WindowCapturer};
+use crate::capture_win::{CaptureError, CaptureStatus, WindowCapturer};
 use crate::protocol::{
     write_frame, DirtyTile, ServerControlRequest, ServerControlResponse, FRAME_FLAG_CLOSED,
     FRAME_FLAG_KEYFRAME, TILE_SIZE,
@@ -155,7 +155,6 @@ fn handle_stream_client(mut stream: TcpStream, sessions: SessionMap) -> io::Resu
     stream.read_exact(&mut id_buf)?;
     let transfer_id = u32::from_le_bytes(id_buf);
 
-    // Wait briefly in case the async start_stream IPC arrives a few milliseconds after TCP connect.
     let mut session = None;
     for _ in 0..25 {
         {
@@ -190,12 +189,16 @@ fn handle_stream_client(mut stream: TcpStream, sessions: SessionMap) -> io::Resu
     let mut prev_w: u16 = 0;
     let mut prev_h: u16 = 0;
     let mut tile_buf: Vec<u8> = Vec::with_capacity(TILE_SIZE * TILE_SIZE * 4);
-    let frame_interval = Duration::from_millis(16); // ~60fps cap
+    let frame_interval = Duration::from_millis(16);
 
     while !session.stop.load(Ordering::Relaxed) {
         let t0 = Instant::now();
         let (w, h) = match capturer.capture_bgra(&mut curr_frame) {
-            Ok(dims) => dims,
+            Ok(CaptureStatus::Frame(w, h)) => (w, h),
+            Ok(CaptureStatus::NoChange) => {
+                // Event-driven DXGI idle: zero tile-diff work needed!
+                continue;
+            }
             Err(CaptureError::WindowClosed) => {
                 eprintln!("[sidecar-server] window closed/hidden id={transfer_id}, notifying client");
                 let _ = write_frame(&mut stream, 0, 0, FRAME_FLAG_CLOSED, &[]);

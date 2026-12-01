@@ -469,9 +469,12 @@ private:
   bool m_defaultLockToComputerState = false;
   bool m_disableLockToComputer = false;
   bool m_enableClipboard = true;
+  void restoreTransferredWindows(const std::string &clientName);
+
   struct TransferredWindow
   {
     uint64_t hwnd = 0;
+    std::string clientName;
     int32_t vx = 0;
     int32_t vy = 0;
     int32_t vw = 0;

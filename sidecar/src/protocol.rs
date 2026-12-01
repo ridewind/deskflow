@@ -94,6 +94,17 @@ pub enum ClientInputEvent {
         vk: u16,
         down: bool,
     },
+    Text {
+        #[serde(rename = "transferId")]
+        transfer_id: u32,
+        text: String,
+    },
+    Resize {
+        #[serde(rename = "transferId")]
+        transfer_id: u32,
+        w: u32,
+        h: u32,
+    },
     RestoreWindow {
         #[serde(rename = "transferId")]
         transfer_id: u32,

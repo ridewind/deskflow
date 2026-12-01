@@ -752,8 +752,70 @@ bool MSWindowsComputer::moveWindowToVirtualMonitor(
 
   const int32_t winW = (std::min)(static_cast<int32_t>(origRect.right - origRect.left), (std::max)(vWidth - 32, 320));
   const int32_t winH = (std::min)(static_cast<int32_t>(origRect.bottom - origRect.top), (std::max)(vHeight - 32, 240));
-  const int32_t targetX = vLeft + 16;
-  const int32_t targetY = vTop + 16;
+
+  // Pick a non-overlapping slot on the virtual monitor when multiple windows are transferred.
+  std::vector<RECT> occupied;
+  for (auto it = m_transferredOrigRects.begin(); it != m_transferredOrigRects.end();) {
+    if (it->first == hwndValue) {
+      ++it;
+      continue;
+    }
+    HWND other = reinterpret_cast<HWND>(static_cast<uintptr_t>(it->first));
+    RECT otherRect{};
+    if (other != nullptr && IsWindow(other) && IsWindowVisible(other) && GetWindowRect(other, &otherRect)) {
+      if (otherRect.left >= vLeft - 64 && otherRect.left < m_virtualMonitorRect.right &&
+          otherRect.top >= vTop - 64 && otherRect.top < m_virtualMonitorRect.bottom) {
+        occupied.push_back(otherRect);
+      }
+      ++it;
+    } else {
+      it = m_transferredOrigRects.erase(it);
+    }
+  }
+
+  auto overlapsAny = [&occupied](int32_t x, int32_t y, int32_t w, int32_t h) {
+    for (const auto &occ : occupied) {
+      if (x < occ.right && (x + w) > occ.left && y < occ.bottom && (y + h) > occ.top) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  int32_t targetX = vLeft + 16;
+  int32_t targetY = vTop + 16;
+  bool foundSlot = !overlapsAny(targetX, targetY, winW, winH);
+  if (!foundSlot) {
+    for (const auto &occ : occupied) {
+      const int32_t candX = static_cast<int32_t>(occ.right) + 16;
+      const int32_t candY = static_cast<int32_t>(occ.top);
+      if (candX + winW <= m_virtualMonitorRect.right - 8 && candY + winH <= m_virtualMonitorRect.bottom - 8 &&
+          !overlapsAny(candX, candY, winW, winH)) {
+        targetX = candX;
+        targetY = candY;
+        foundSlot = true;
+        break;
+      }
+    }
+  }
+  if (!foundSlot) {
+    for (const auto &occ : occupied) {
+      const int32_t candX = vLeft + 16;
+      const int32_t candY = static_cast<int32_t>(occ.bottom) + 16;
+      if (candX + winW <= m_virtualMonitorRect.right - 8 && candY + winH <= m_virtualMonitorRect.bottom - 8 &&
+          !overlapsAny(candX, candY, winW, winH)) {
+        targetX = candX;
+        targetY = candY;
+        foundSlot = true;
+        break;
+      }
+    }
+  }
+  if (!foundSlot && !occupied.empty()) {
+    const int32_t offset = static_cast<int32_t>((occupied.size() % 6) * 48);
+    targetX = (std::min)(vLeft + 16 + offset, (std::max)(vLeft + 16, static_cast<int32_t>(m_virtualMonitorRect.right) - winW - 8));
+    targetY = (std::min)(vTop + 16 + offset, (std::max)(vTop + 16, static_cast<int32_t>(m_virtualMonitorRect.bottom) - winH - 8));
+  }
 
   SetWindowPos(target, HWND_TOP, targetX, targetY, winW, winH, SWP_NOACTIVATE | SWP_SHOWWINDOW);
 
@@ -961,6 +1023,54 @@ bool MSWindowsComputer::injectWindowInput(
     input.ki.dwFlags = down ? 0 : KEYEVENTF_KEYUP;
     input.ki.dwExtraInfo = MSWindowsHook::kInjectedExtraInfoMagic;
     SendInput(1, &input, sizeof(INPUT));
+    return true;
+  }
+
+  if (eventType == "text") {
+    const QString text = obj.value("text").toString();
+    if (text.isEmpty()) {
+      return false;
+    }
+    if (target != nullptr && IsWindow(target)) {
+      SetForegroundWindow(target);
+    }
+    std::vector<INPUT> inputs;
+    inputs.reserve(static_cast<size_t>(text.size()) * 2);
+    const char16_t *utf16 = text.utf16();
+    for (qsizetype i = 0; i < text.size(); ++i) {
+      INPUT down{};
+      down.type = INPUT_KEYBOARD;
+      down.ki.wVk = 0;
+      down.ki.wScan = static_cast<WORD>(utf16[i]);
+      down.ki.dwFlags = KEYEVENTF_UNICODE;
+      down.ki.dwExtraInfo = MSWindowsHook::kInjectedExtraInfoMagic;
+      inputs.push_back(down);
+
+      INPUT up = down;
+      up.ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP;
+      inputs.push_back(up);
+    }
+    if (!inputs.empty()) {
+      SendInput(static_cast<UINT>(inputs.size()), inputs.data(), sizeof(INPUT));
+    }
+    return true;
+  }
+
+  if (eventType == "resize") {
+    if (target == nullptr || !IsWindow(target)) {
+      return false;
+    }
+    const int32_t reqW = (std::max)(obj.value("w").toInt(0), 200);
+    const int32_t reqH = (std::max)(obj.value("h").toInt(0), 150);
+    const int32_t maxW = m_hasVirtualMonitor
+        ? (std::max)(static_cast<int32_t>(m_virtualMonitorRect.right - m_virtualMonitorRect.left) - 16, 320)
+        : reqW;
+    const int32_t maxH = m_hasVirtualMonitor
+        ? (std::max)(static_cast<int32_t>(m_virtualMonitorRect.bottom - m_virtualMonitorRect.top) - 16, 240)
+        : reqH;
+    const int32_t finalW = (std::min)(reqW, maxW);
+    const int32_t finalH = (std::min)(reqH, maxH);
+    SetWindowPos(target, nullptr, 0, 0, finalW, finalH, SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER);
     return true;
   }
 

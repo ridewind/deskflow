@@ -11,7 +11,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 use winit::application::ApplicationHandler;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
-use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::window::{Window, WindowAttributes, WindowId};
@@ -56,6 +56,8 @@ struct ProxyWindowState {
     cursor_x: i32,
     cursor_y: i32,
     last_move_sent: Instant,
+    last_resize_sent: Instant,
+    last_requested_size: (u32, u32),
     last_titlebar_click: Option<Instant>,
     modifiers: ModifiersState,
     has_moved_away_from_left: bool,
@@ -109,12 +111,6 @@ impl ClientApp {
             return;
         }
 
-        // Keep physical inner size 1:1 with captured frame to avoid blurry compositor rescaling.
-        let current_size = state.window.inner_size();
-        if current_size.width != w || current_size.height != h {
-            let _ = state.window.request_inner_size(PhysicalSize::new(w, h));
-        }
-
         let (Some(nw), Some(nh)) = (NonZeroU32::new(w), NonZeroU32::new(h)) else {
             return;
         };
@@ -148,7 +144,6 @@ impl ApplicationHandler<UserEvent> for ClientApp {
 
                 let width = w.max(64);
                 let height = h.max(64);
-                // Place slightly inset from x=0 so X11 left-edge restore doesn't immediately trigger on open.
                 let pos_x = entry_x.max(24);
                 let pos_y = (entry_y - (height as i32 / 2)).max(24);
 
@@ -157,7 +152,7 @@ impl ApplicationHandler<UserEvent> for ClientApp {
                     .with_inner_size(PhysicalSize::new(width, height))
                     .with_position(PhysicalPosition::new(pos_x, pos_y))
                     .with_decorations(false)
-                    .with_resizable(false);
+                    .with_resizable(true);
 
                 let window = match event_loop.create_window(attrs) {
                     Ok(win) => Rc::new(win),
@@ -166,6 +161,9 @@ impl ApplicationHandler<UserEvent> for ClientApp {
                         return;
                     }
                 };
+
+                // Enable IME so Ubuntu IBus/Fcitx5 Chinese input commits directly via WindowEvent::Ime.
+                window.set_ime_allowed(true);
 
                 let context = match Context::new(window.clone()) {
                     Ok(ctx) => ctx,
@@ -202,6 +200,8 @@ impl ApplicationHandler<UserEvent> for ClientApp {
                         cursor_x: 0,
                         cursor_y: 0,
                         last_move_sent: Instant::now(),
+                        last_resize_sent: Instant::now(),
+                        last_requested_size: (width, height),
                         last_titlebar_click: None,
                         modifiers: ModifiersState::empty(),
                         has_moved_away_from_left: false,
@@ -217,7 +217,7 @@ impl ApplicationHandler<UserEvent> for ClientApp {
 
                 self.redraw_window(win_id);
                 eprintln!(
-                    "[sidecar-client] opened 1:1 physical proxy window id={transfer_id} {width}x{height} -> {host}:{port}"
+                    "[sidecar-client] opened 1:1 resizable+IME proxy window id={transfer_id} {width}x{height} -> {host}:{port}"
                 );
             }
             UserEvent::CloseWindow { transfer_id } => {
@@ -248,6 +248,37 @@ impl ApplicationHandler<UserEvent> for ClientApp {
                     let tid = state.transfer_id;
                     self.emit_input(ClientInputEvent::WindowClosed { transfer_id: tid });
                     self.close_transfer(tid);
+                }
+            }
+            WindowEvent::Resized(new_size) => {
+                let mut resize_ev = None;
+                if let Some(state) = self.windows_by_id.get_mut(&window_id) {
+                    let nw = new_size.width.max(200);
+                    let nh = new_size.height.max(150);
+                    if (nw, nh) != state.last_requested_size
+                        && state.last_resize_sent.elapsed() >= Duration::from_millis(60)
+                    {
+                        state.last_requested_size = (nw, nh);
+                        state.last_resize_sent = Instant::now();
+                        resize_ev = Some(ClientInputEvent::Resize {
+                            transfer_id: state.transfer_id,
+                            w: nw,
+                            h: nh,
+                        });
+                    }
+                }
+                if let Some(ev) = resize_ev {
+                    self.emit_input(ev);
+                }
+            }
+            WindowEvent::Ime(Ime::Commit(text)) => {
+                if !text.is_empty() {
+                    if let Some(state) = self.windows_by_id.get(&window_id) {
+                        self.emit_input(ClientInputEvent::Text {
+                            transfer_id: state.transfer_id,
+                            text,
+                        });
+                    }
                 }
             }
             WindowEvent::ModifiersChanged(new_mods) => {
@@ -306,8 +337,6 @@ impl ApplicationHandler<UserEvent> for ClientApp {
                 button,
                 ..
             } => {
-                // Intercept titlebar left-drag (or Alt+left-drag) locally so the Ubuntu proxy window moves
-                // cleanly instead of sending titlebar drag to Windows and making the Windows window fly off!
                 if button == MouseButton::Left {
                     let mut restore_tid = None;
                     let mut handled_locally = false;
@@ -324,7 +353,6 @@ impl ApplicationHandler<UserEvent> for ClientApp {
                             handled_locally = true;
                             state.suppress_next_left_up = true;
 
-                            // Double-click titlebar restores the window back to Windows (universal X11 + Wayland).
                             let now = Instant::now();
                             if in_titlebar_drag_zone
                                 && state
@@ -403,6 +431,23 @@ impl ApplicationHandler<UserEvent> for ClientApp {
                         if let Some(tid) = restore_tid {
                             self.request_restore(tid);
                             return;
+                        }
+                    }
+
+                    // If the key event produced non-ASCII Unicode text (e.g. CJK via non-IME path),
+                    // send it as Unicode text on press instead of a raw VK code.
+                    if key_ev.state == ElementState::Pressed {
+                        if let Some(txt) = key_ev.text.as_ref() {
+                            let s = txt.as_str();
+                            if !s.is_empty() && s.chars().any(|c| !c.is_ascii()) {
+                                if let Some(state) = self.windows_by_id.get(&window_id) {
+                                    self.emit_input(ClientInputEvent::Text {
+                                        transfer_id: state.transfer_id,
+                                        text: s.to_string(),
+                                    });
+                                    return;
+                                }
+                            }
                         }
                     }
 

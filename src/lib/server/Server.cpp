@@ -152,10 +152,18 @@ Server::Server(ServerConfig &config, PrimaryClient *primaryClient, deskflow::Com
     LOG_INFO("default computer lock is on, locking cursor to computer");
     m_lockedToComputer = true;
   }
+
+#ifdef _WIN32
+  std::thread([]() { deskflow::WindowSidecarClient::ensureSidecarRunning(true, 24810); }).detach();
+#endif
 }
 
 Server::~Server()
 {
+  restoreTransferredWindows("");
+#ifdef _WIN32
+  deskflow::WindowSidecarClient::stopManagedSidecar();
+#endif
   // remove event handlers and timers
   using enum EventTypes;
   m_events->removeHandler(KeyStateKeyDown, m_inputFilter);
@@ -365,6 +373,30 @@ bool Server::isLockedToComputerServer() const
 {
   // locked if scroll-lock is toggled on
   return m_lockedToComputer;
+}
+
+void Server::restoreTransferredWindows(const std::string &clientName)
+{
+  for (auto it = m_transferredWindows.begin(); it != m_transferredWindows.end();) {
+    if (!clientName.empty() && it->second.clientName != clientName) {
+      ++it;
+      continue;
+    }
+    const uint32_t transferId = it->first;
+    const uint64_t hwnd = it->second.hwnd;
+    m_primaryClient->restoreWindowFromVirtualMonitor(hwnd);
+    const std::string stopReq =
+        std::string("{\"cmd\":\"stop_stream\",\"transferId\":") + std::to_string(transferId) + "}";
+    std::thread([stopReq]() {
+      std::string reply;
+      deskflow::WindowSidecarClient::sendCommandAndReadReply(24810, stopReq, reply, 100);
+    }).detach();
+    LOG_INFO(
+        "auto-recalled transferred window transferId=%u hwnd=0x%llx (client=\"%s\")", transferId,
+        static_cast<unsigned long long>(hwnd), it->second.clientName.c_str()
+    );
+    it = m_transferredWindows.erase(it);
+  }
 }
 
 void Server::handleWindowInput(uint32_t transferId, const std::string &inputJson)
@@ -1767,7 +1799,7 @@ bool Server::onMouseMovePrimary(int32_t x, int32_t y)
           }
         }).detach();
 
-        m_transferredWindows[transferId] = TransferredWindow{dragInfo.hwnd, vx, vy, vw, vh};
+        m_transferredWindows[transferId] = TransferredWindow{dragInfo.hwnd, newComputer->getName(), vx, vy, vw, vh};
 
         std::string escapedTitle;
         escapedTitle.reserve(dragInfo.title.size());
@@ -2066,6 +2098,11 @@ bool Server::removeClient(BaseClientProxy *client)
   m_events->removeHandler(ComputerShapeChanged, client->getEventTarget());
   m_events->removeHandler(ClipboardGrabbed, client->getEventTarget());
   m_events->removeHandler(ClipboardChanged, client->getEventTarget());
+
+  // auto-recall any windows transferred to this disconnecting client
+  if (client != m_primaryClient) {
+    restoreTransferredWindows(getName(client));
+  }
 
   // remove from list
   m_clients.erase(getName(client));

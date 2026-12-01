@@ -29,6 +29,14 @@ endif()
 
 set(CPACK_PACKAGE_NAME "${CMAKE_PROJECT_PROPER_NAME}")
 
+# Bundle optional Rust window-streaming sidecar alongside deskflow.exe if present
+if(EXISTS "${CMAKE_SOURCE_DIR}/sidecar/target/release/deskflow-window-sidecar.exe")
+  install(
+    PROGRAMS "${CMAKE_SOURCE_DIR}/sidecar/target/release/deskflow-window-sidecar.exe"
+    DESTINATION "${CMAKE_INSTALL_BINDIR}"
+  )
+endif()
+
 # Menu Entry
 set(CPACK_WIX_PROGRAM_MENU_FOLDER "${CMAKE_PROJECT_PROPER_NAME}")
 set(CPACK_PACKAGE_EXECUTABLES "deskflow" "${CMAKE_PROJECT_PROPER_NAME}")

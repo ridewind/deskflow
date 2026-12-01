@@ -33,6 +33,7 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QMetaEnum>
+#include <thread>
 
 #include <cstdlib>
 #include <cstring>
@@ -172,6 +173,9 @@ void Client::handshakeComplete()
 {
   m_ready = true;
   m_computer->enable();
+#if !defined(_WIN32) && !defined(__APPLE__)
+  std::thread([]() { deskflow::WindowSidecarClient::ensureSidecarRunning(false, 24811); }).detach();
+#endif
   if (m_relativeMouseMoves && !m_hasRelativeRestorePosition) {
     saveRelativeRestorePosition();
   }
@@ -217,6 +221,9 @@ void Client::handleWindowTransfer(
   req.insert("entryX", static_cast<int>(entryX));
   req.insert("entryY", static_cast<int>(entryY));
 
+#if !defined(_WIN32) && !defined(__APPLE__)
+  deskflow::WindowSidecarClient::ensureSidecarRunning(false, 24811);
+#endif
   const std::string line = QJsonDocument(req).toJson(QJsonDocument::Compact).toStdString();
   if (!m_sidecarClient.sendPersistentLine(24811, line, [this](const std::string &evLine) {
         if (m_events != nullptr) {
@@ -579,6 +586,9 @@ void Client::setupTimer()
 void Client::cleanup()
 {
   m_sidecarClient.disconnect();
+#if !defined(_WIN32) && !defined(__APPLE__)
+  deskflow::WindowSidecarClient::stopManagedSidecar();
+#endif
   if (m_events != nullptr) {
     m_events->removeHandler(EventTypes::ClientWindowInputReady, this);
   }
