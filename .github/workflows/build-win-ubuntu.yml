@@ -114,20 +114,20 @@ jobs:
           modules: "qtwebsockets"
           cache: true
 
-      - name: Build libei 1.3.0 & libportal 0.9.1 into /opt/deskflow-deps
+      - name: Build libei 1.6.0 & libportal 0.10.0 into /opt/deskflow-deps
         run: |
           python3 -m pip install --quiet attrs jinja2 pyyaml
-          git clone --depth 1 --branch 1.3.0 https://gitlab.freedesktop.org/libinput/libei.git /tmp/libei
+          git clone --depth 1 --branch 1.6.0 https://gitlab.freedesktop.org/libinput/libei.git /tmp/libei
           meson setup /tmp/libei/build /tmp/libei \
             --prefix=/opt/deskflow-deps \
             -Dtests=disabled -Ddocumentation=[] -Dliboeffis=disabled
           ninja -C /tmp/libei/build
           sudo ninja -C /tmp/libei/build install
 
-          git clone --depth 1 --branch 0.9.1 https://github.com/flatpak/libportal.git /tmp/libportal
+          git clone --depth 1 --branch 0.10.0 https://github.com/flatpak/libportal.git /tmp/libportal
           meson setup /tmp/libportal/build /tmp/libportal \
             --prefix=/opt/deskflow-deps \
-            -Ddocs=false -Dtests=false -Dintrospection=false -Dvapi=false
+            -Ddocs=false -Dtests=false -Dportal-tests=false -Dintrospection=false -Dvapi=false
           ninja -C /tmp/libportal/build
           sudo ninja -C /tmp/libportal/build install
 
