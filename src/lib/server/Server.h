@@ -199,6 +199,7 @@ public:
   void getClients(std::vector<std::string> &list) const;
   void sendConnectedClientsIpc() const;
   size_t getMaximumClipboardSizeBytes() const;
+  void handleWindowInput(uint32_t transferId, const std::string &inputJson);
 
   //@}
 
@@ -217,7 +218,6 @@ private:
   // returns true iff mouse should be locked to the current m_computer
   // according to this object or the primary client.
   bool isLockedToComputer() const;
-  void handleWindowInput(uint32_t transferId, const std::string &inputJson);
 
   // returns the jump zone of the client
   int32_t getJumpZoneSize(const BaseClientProxy *) const;
