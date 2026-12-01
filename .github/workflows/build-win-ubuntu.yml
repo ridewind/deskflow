@@ -15,60 +15,32 @@ env:
   CMAKE_CONFIGURE: "cmake -Bbuild -DCMAKE_BUILD_TYPE=Release -DSKIP_BUILD_TESTS=ON"
 
 jobs:
-  build-packages:
-    name: ${{ matrix.target.name }}
-    runs-on: ${{ matrix.target.runs-on }}
-    container: ${{ matrix.target.container }}
-    timeout-minutes: ${{ matrix.target.timeout }}
-    strategy:
-      fail-fast: false
-      matrix:
-        target:
-          - name: "windows-2022-x64"
-            runs-on: "windows-2022"
-            timeout: 30
-            config-args: "-G Ninja"
-            vcpkg-triplet: x64-windows-release
-            arch: "amd64"
-            qt-version: 6.12
-
-          - name: "ubuntu-latest-x86_64"
-            runs-on: ubuntu-latest
-            container: ubuntu:latest
-            like: "debian"
-            timeout: 20
-            config-args: "-G Ninja -DCMAKE_INSTALL_PREFIX=/usr"
-
+  windows-x64:
+    name: windows-2022-x64
+    runs-on: windows-2022
+    timeout-minutes: 30
     steps:
-      - name: Install Git on Container
-        if: ${{ matrix.target.container }}
-        shell: bash
-        run: |
-          apt update -qqq > /dev/null && apt install -qqq git devscripts > /dev/null
-
       - name: Fancy Checkout
         uses: sithlord48/fancy-checkout@v2
 
       - name: Setup VC++ environment
-        if: ${{ runner.os == 'Windows' }}
         uses: TheMrMilchmann/setup-msvc-dev@v4
         with:
-          arch: ${{ matrix.target.arch }}
+          arch: amd64
           spectre: true
 
       - name: Install dependencies
         id: get-deps
         uses: ./.github/actions/install-dependencies
         with:
-          qt-version: ${{ matrix.target.qt-version }}
-          vcpkg-triplet: ${{ matrix.target.vcpkg-triplet }}
-          like: ${{ matrix.target.like }}
+          qt-version: 6.12
+          vcpkg-triplet: x64-windows-release
 
       - name: Get version
         uses: ./.github/actions/get-version
 
       - name: Configure
-        run: ${{ env.CMAKE_CONFIGURE }} ${{ matrix.target.config-args }} ${{ steps.get-deps.outputs.vcpkg-cmake-config }} -DPACKAGE_VERSION_LABEL="${{ env.DESKFLOW_PACKAGE_VERSION }}"
+        run: ${{ env.CMAKE_CONFIGURE }} -G Ninja ${{ steps.get-deps.outputs.vcpkg-cmake-config }} -DPACKAGE_VERSION_LABEL="${{ env.DESKFLOW_PACKAGE_VERSION }}"
 
       - name: Build and Package
         shell: bash
@@ -77,5 +49,36 @@ jobs:
       - name: Upload Package Artifact
         uses: actions/upload-artifact@v7
         with:
-          name: package-${{ env.PACKAGE_PREFIX }}-${{ matrix.target.name }}
+          name: package-${{ env.PACKAGE_PREFIX }}-windows-2022-x64
           path: ${{ github.workspace }}/build/deskflow[-_]*.*
+
+  linux-flatpak-x64:
+    name: flatpak-x86_64
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    container:
+      image: ghcr.io/flathub-infra/flatpak-github-actions:kde-6.10
+      options: --privileged
+    steps:
+      - name: Check out repository
+        uses: sithlord48/fancy-checkout@v2
+
+      - run: git config --global protocol.file.allow always
+
+      - name: Get version
+        uses: ./.github/actions/get-version
+
+      - name: Build Flatpak
+        uses: flatpak/flatpak-github-actions/flatpak-builder@v6
+        with:
+          bundle: deskflow-${{ env.DESKFLOW_PACKAGE_VERSION }}-linux-x86_64.flatpak
+          manifest-path: deploy/linux/flatpak/org.deskflow.deskflow.yml
+          cache-key: flatpak-builder-x86_64-2.0
+          arch: x86_64
+          upload-artifact: false
+
+      - name: Upload Flatpak Artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: package-${{ env.PACKAGE_PREFIX }}-flatpak-x86_64
+          path: ${{ github.workspace }}/deskflow[-_]*.flatpak
