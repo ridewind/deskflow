@@ -151,7 +151,7 @@ jobs:
           BUNDLE="deskflow-${{ env.DESKFLOW_PACKAGE_VERSION }}-ubuntu-24.04-x86_64-portable"
           mkdir -p "${BUNDLE}/bin" "${BUNDLE}/lib" "${BUNDLE}/qt-plugins"
 
-          cp build/bin/deskflow build/bin/deskflow-core build/bin/deskflow-daemon "${BUNDLE}/bin/"
+          cp build/bin/deskflow build/bin/deskflow-core "${BUNDLE}/bin/"
 
           # Bundle Qt6 libraries and plugins
           QT_LIB="${{ env.Qt6_DIR }}/lib"
