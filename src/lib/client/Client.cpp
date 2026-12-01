@@ -176,6 +176,16 @@ void Client::handshakeComplete()
   sendEvent(EventTypes::ClientConnected);
 }
 
+void Client::handleWindowTransfer(
+    uint32_t transferId, uint32_t flags, int16_t entryX, int16_t entryY, const std::string &metadataJson
+)
+{
+  LOG_INFO(
+      "window transfer received on client \"%s\": id=%u flags=0x%x entry=(%d,%d) meta=%s", m_name.c_str(),
+      transferId, flags, entryX, entryY, metadataJson.c_str()
+  );
+}
+
 bool Client::isConnected() const
 {
   return (m_server != nullptr);

@@ -11,6 +11,7 @@
 #include "deskflow/PlatformComputer.h"
 #include "platform/MSWindowsHook.h"
 #include "platform/MSWindowsPowerManager.h"
+#include "platform/MSWindowsWindowDragTracker.h"
 
 #include <map>
 #include <string>
@@ -91,6 +92,8 @@ public:
   int32_t getJumpZoneSize() const override;
   bool isAnyMouseButtonDown(uint32_t &buttonID) const override;
   void getCursorCenter(int32_t &x, int32_t &y) const override;
+  bool getActiveDragWindow(deskflow::DragWindowInfo &info) const override;
+  bool cancelLocalWindowDrag(uint64_t hwnd) override;
 
   // ISecondaryComputer overrides
   void fakeMouseButton(ButtonID id, bool press) override;
@@ -336,4 +339,7 @@ private:
 
   PrimaryKeyDownList m_primaryKeyDownList;
   MSWindowsPowerManager m_powerManager;
+  MSWindowsWindowDragTracker m_windowDragTracker;
+  RECT m_virtualMonitorRect = {0, 0, 0, 0};
+  bool m_hasVirtualMonitor = false;
 };

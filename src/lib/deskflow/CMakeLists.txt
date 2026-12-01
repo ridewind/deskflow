@@ -45,6 +45,7 @@ add_library(${lib_name} STATIC ${PLATFORM_CODE}
   DisplayException.cpp
   DisplayException.h
   DisplayInvalidException.h
+  DragWindowInfo.h
   IApp.h
   IClient.h
   IClipboard.cpp

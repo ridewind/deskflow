@@ -482,6 +482,10 @@ static LRESULT CALLBACK keyboardLLHook(int code, WPARAM wParam, LPARAM lParam)
     // decode the message
     KBDLLHOOKSTRUCT *info = reinterpret_cast<KBDLLHOOKSTRUCT *>(lParam);
 
+    if (info->dwExtraInfo == MSWindowsHook::kInjectedExtraInfoMagic) {
+      return CallNextHookEx(g_keyboardLL, code, wParam, lParam);
+    }
+
     bool const injected = info->flags & LLKHF_INJECTED;
     if (!g_isPrimary && injected) {
       return CallNextHookEx(g_keyboardLL, code, wParam, lParam);
@@ -628,6 +632,10 @@ static LRESULT CALLBACK mouseLLHook(int code, WPARAM wParam, LPARAM lParam)
   if (code >= 0) {
     // decode the message
     MSLLHOOKSTRUCT *info = reinterpret_cast<MSLLHOOKSTRUCT *>(lParam);
+
+    if (info->dwExtraInfo == MSWindowsHook::kInjectedExtraInfoMagic) {
+      return CallNextHookEx(g_mouseLL, code, wParam, lParam);
+    }
 
     bool const injected = info->flags & LLMHF_INJECTED;
     if (!g_isPrimary && injected) {

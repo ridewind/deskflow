@@ -69,6 +69,16 @@ bool PrimaryClient::isLockedToComputer() const
   return m_computer->isLockedToComputer();
 }
 
+bool PrimaryClient::getActiveDragWindow(deskflow::DragWindowInfo &info) const
+{
+  return m_computer->getActiveDragWindow(info);
+}
+
+bool PrimaryClient::cancelLocalWindowDrag(uint64_t hwnd)
+{
+  return m_computer->cancelLocalWindowDrag(hwnd);
+}
+
 void *PrimaryClient::getEventTarget() const
 {
   return m_computer->getEventTarget();

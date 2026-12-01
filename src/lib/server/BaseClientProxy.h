@@ -80,6 +80,16 @@ public:
   virtual void fileChunkSending(uint8_t mark, char *data, size_t dataSize) = 0;
   virtual std::string getSecureInputApp() const = 0;
   virtual void secureInputNotification(const std::string &app) const = 0;
+  virtual void sendWindowTransfer(
+      uint32_t transferId, uint32_t flags, int16_t entryX, int16_t entryY, const std::string &metadataJson
+  ) const
+  {
+    (void)transferId;
+    (void)flags;
+    (void)entryX;
+    (void)entryY;
+    (void)metadataJson;
+  }
   std::string getName() const override;
   virtual deskflow::IStream *getStream() const = 0;
 

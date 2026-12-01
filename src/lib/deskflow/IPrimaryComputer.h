@@ -8,6 +8,7 @@
 
 #pragma once
 
+#include "deskflow/DragWindowInfo.h"
 #include "deskflow/KeyTypes.h"
 #include "deskflow/MouseTypes.h"
 
@@ -172,6 +173,20 @@ public:
   the edges of the computer, typically the center.
   */
   virtual void getCursorCenter(int32_t &x, int32_t &y) const = 0;
+
+  //! Get active dragged top-level window info (Windows primary only)
+  virtual bool getActiveDragWindow(deskflow::DragWindowInfo &info) const
+  {
+    (void)info;
+    return false;
+  }
+
+  //! Cancel an active local window move drag (Windows primary only)
+  virtual bool cancelLocalWindowDrag(uint64_t hwnd)
+  {
+    (void)hwnd;
+    return false;
+  }
 
   //@}
 };

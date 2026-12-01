@@ -379,6 +379,22 @@ void Computer::getCursorCenter(int32_t &x, int32_t &y) const
   m_computer->getCursorCenter(x, y);
 }
 
+bool Computer::getActiveDragWindow(DragWindowInfo &info) const
+{
+  if (!m_isPrimary || m_computer == nullptr) {
+    return false;
+  }
+  return m_computer->getActiveDragWindow(info);
+}
+
+bool Computer::cancelLocalWindowDrag(uint64_t hwnd)
+{
+  if (!m_isPrimary || m_computer == nullptr) {
+    return false;
+  }
+  return m_computer->cancelLocalWindowDrag(hwnd);
+}
+
 KeyModifierMask Computer::getActiveModifiers() const
 {
   return m_computer->getActiveModifiers();

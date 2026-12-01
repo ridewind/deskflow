@@ -47,6 +47,8 @@ class MSWindowsHook
 {
 public:
   static constexpr int kVirtualKeyCount = 256;
+  //! Tag written into INPUT.dwExtraInfo for Deskflow-injected local/reverse input to avoid hook loops
+  static constexpr ULONG_PTR kInjectedExtraInfoMagic = 0x44465744u;
 
   MSWindowsHook() = default;
   ~MSWindowsHook();

@@ -1162,6 +1162,12 @@ extern const char *const kMsgDSecureInputNotification;
  */
 extern const char *const kMsgDLanguageSynchronisation;
 
+//! Window transfer signaling (Primary -> Secondary): "DWTR%4i%4i%2i%2i%s"
+extern const char *const kMsgDWindowTransfer;
+
+//! Window transfer acknowledgment (Secondary -> Primary): "DWAK%4i%1i"
+extern const char *const kMsgDWindowAck;
+
 /** @} */ // end of protocol_system group
 
 /** @} */ // end of protocol_data group

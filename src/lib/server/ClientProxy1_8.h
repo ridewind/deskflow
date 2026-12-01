@@ -16,6 +16,12 @@ public:
 
   void keyDown(KeyID, KeyModifierMask, KeyButton, const std::string &) override;
   void keyRepeat(KeyID, KeyModifierMask, int32_t count, KeyButton, const std::string &) override;
+  void sendWindowTransfer(
+      uint32_t transferId, uint32_t flags, int16_t entryX, int16_t entryY, const std::string &metadataJson
+  ) const override;
+
+protected:
+  bool parseMessage(const uint8_t *code) override;
 
 private:
   void synchronizeLanguages() const;

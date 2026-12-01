@@ -7,6 +7,7 @@
 #include "client/ServerProxy1_8.h"
 
 #include "base/Log.h"
+#include "client/Client.h"
 #include "deskflow/ProtocolTypes.h"
 #include "deskflow/ProtocolUtil.h"
 #include "deskflow/ipc/CoreIpc.h"
@@ -58,6 +59,8 @@ ServerProxy::ConnectionResult ServerProxy1_8::parseMessage(const uint8_t *code)
     );
 
     keyRepeat(id, mask, count, button, lang);
+  } else if (memcmp(code, kMsgDWindowTransfer, 4) == 0) {
+    handleWindowTransfer();
   } else if (memcmp(code, kMsgCEnter, 4) == 0) {
     m_serverLayout.clear();
     m_isUserNotifiedAboutLayoutSyncError = false;
@@ -100,4 +103,21 @@ void ServerProxy1_8::setActiveServerLayout(const std::string_view &layout)
   } else {
     m_isUserNotifiedAboutLayoutSyncError = false;
   }
+}
+
+void ServerProxy1_8::handleWindowTransfer()
+{
+  uint32_t transferId = 0;
+  uint32_t flags = 0;
+  int16_t entryX = 0;
+  int16_t entryY = 0;
+  std::string metadataJson;
+  ProtocolUtil::readf(getStream(), kMsgDWindowTransfer + 4, &transferId, &flags, &entryX, &entryY, &metadataJson);
+
+  if (auto *client = getClient(); client != nullptr) {
+    client->handleWindowTransfer(transferId, flags, entryX, entryY, metadataJson);
+  }
+
+  const uint8_t statusOk = 0;
+  ProtocolUtil::writef(getStream(), kMsgDWindowAck, transferId, statusOk);
 }

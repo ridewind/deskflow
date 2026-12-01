@@ -13,6 +13,7 @@
 #include "deskflow/AppUtil.h"
 #include "deskflow/Computer.h"
 #include "deskflow/DeskflowException.h"
+#include "deskflow/DragWindowInfo.h"
 #include "deskflow/IPlatformComputer.h"
 #include "deskflow/OptionTypes.h"
 #include "deskflow/PacketStreamFilter.h"
@@ -30,6 +31,7 @@
 #include <array>
 #endif
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
@@ -1693,6 +1695,71 @@ bool Server::onMouseMovePrimary(int32_t x, int32_t y)
     y = ys.at(i);
     // get jump destination
     BaseClientProxy *newComputer = mapToNeighbor(m_active, dir, x, y);
+
+    // Phase 1: Windows -> right-side Ubuntu cross-machine window drag detection
+    if (dir == Direction::Right && newComputer != nullptr && newComputer != m_primaryClient) {
+      deskflow::DragWindowInfo dragInfo;
+      if (m_primaryClient->getActiveDragWindow(dragInfo)) {
+        m_primaryClient->cancelLocalWindowDrag(dragInfo.hwnd);
+
+        const uint32_t transferId = m_nextWindowTransferId++;
+        const uint32_t flags = 0x1u; // Phase 1 signaling test flag
+
+        std::string escapedTitle;
+        escapedTitle.reserve(dragInfo.title.size());
+        for (unsigned char ch : dragInfo.title) {
+          switch (ch) {
+          case '"':
+            escapedTitle += "\\\"";
+            break;
+          case '\\':
+            escapedTitle += "\\\\";
+            break;
+          case '\n':
+            escapedTitle += "\\n";
+            break;
+          case '\r':
+            escapedTitle += "\\r";
+            break;
+          case '\t':
+            escapedTitle += "\\t";
+            break;
+          default:
+            if (ch >= 0x20) {
+              escapedTitle.push_back(static_cast<char>(ch));
+            }
+            break;
+          }
+        }
+
+        char hexHwnd[32] = {};
+        std::snprintf(hexHwnd, sizeof(hexHwnd), "0x%llx", static_cast<unsigned long long>(dragInfo.hwnd));
+        const std::string metadataJson =
+            std::string("{\"hwnd\":\"") + hexHwnd + "\",\"title\":\"" + escapedTitle +
+            "\",\"w\":" + std::to_string(dragInfo.width) + ",\"h\":" + std::to_string(dragInfo.height) +
+            ",\"dpi\":" + std::to_string(dragInfo.dpi) + ",\"port\":0,\"phase\":1}";
+
+        LOG_INFO(
+            "window drag hit right edge -> \"%s\": id=%u hwnd=%s title=\"%s\" size=%dx%d dpi=%u entry=(%d,%d)",
+            newComputer->getName().c_str(), transferId, hexHwnd, dragInfo.title.c_str(), dragInfo.width,
+            dragInfo.height, dragInfo.dpi, x, y
+        );
+
+        newComputer->sendWindowTransfer(
+            transferId, flags, static_cast<int16_t>(x), static_cast<int16_t>(y), metadataJson
+        );
+
+        const char *interceptOnly = std::getenv("DESKFLOW_WINDRAG_INTERCEPT_ONLY");
+        if (interceptOnly != nullptr && std::string(interceptOnly) == "1") {
+          stopSwitch();
+          return false;
+        }
+
+        // Default Phase 1 behavior: cancel local drag and allow cursor to enter Ubuntu normally.
+        switchComputer(newComputer, x, y, false);
+        return true;
+      }
+    }
 
     // should we switch or not?
     if (isSwitchOkay(newComputer, dir, x, y, xc, yc)) {

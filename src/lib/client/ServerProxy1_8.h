@@ -26,6 +26,7 @@ protected:
 private:
   void setServerLayouts();
   void setActiveServerLayout(const std::string_view &layout);
+  void handleWindowTransfer();
 
   std::string m_serverLayout;
   bool m_isUserNotifiedAboutLayoutSyncError = false;

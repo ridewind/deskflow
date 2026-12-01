@@ -8,6 +8,7 @@
 #pragma once
 
 #include "deskflow/ClipboardTypes.h"
+#include "deskflow/DragWindowInfo.h"
 #include "deskflow/IComputer.h"
 #include "deskflow/KeyTypes.h"
 #include "deskflow/MouseTypes.h"
@@ -251,6 +252,8 @@ public:
   the edges of the computer, typically the center.
   */
   void getCursorCenter(int32_t &x, int32_t &y) const;
+  bool getActiveDragWindow(DragWindowInfo &info) const;
+  bool cancelLocalWindowDrag(uint64_t hwnd);
 
   //! Get the active modifiers
   /*!

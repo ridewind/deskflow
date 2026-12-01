@@ -131,6 +131,9 @@ public:
   Notifies the client that the connection handshake has completed.
   */
   virtual void handshakeComplete();
+  void handleWindowTransfer(
+      uint32_t transferId, uint32_t flags, int16_t entryX, int16_t entryY, const std::string &metadataJson
+  );
 
   //@}
   //! @name accessors

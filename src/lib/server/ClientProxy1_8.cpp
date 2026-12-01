@@ -10,6 +10,8 @@
 
 #include "ClientProxy1_8.h"
 
+#include <cstring>
+
 ClientProxy1_8::ClientProxy1_8(
     const std::string &name, deskflow::IStream *adoptedStream, Server *server, IEventQueue *events
 )
@@ -48,4 +50,27 @@ void ClientProxy1_8::keyRepeat(
       count, button, language.c_str()
   );
   ProtocolUtil::writef(getStream(), kMsgDKeyRepeat, key, mask, count, button, &language);
+}
+
+void ClientProxy1_8::sendWindowTransfer(
+    uint32_t transferId, uint32_t flags, int16_t entryX, int16_t entryY, const std::string &metadataJson
+) const
+{
+  LOG_INFO(
+      "send window transfer to \"%s\": id=%u flags=0x%x entry=(%d,%d) meta=%s", getName().c_str(), transferId,
+      flags, entryX, entryY, metadataJson.c_str()
+  );
+  ProtocolUtil::writef(getStream(), kMsgDWindowTransfer, transferId, flags, entryX, entryY, &metadataJson);
+}
+
+bool ClientProxy1_8::parseMessage(const uint8_t *code)
+{
+  if (memcmp(code, kMsgDWindowAck, 4) == 0) {
+    uint32_t transferId = 0;
+    uint8_t status = 0;
+    ProtocolUtil::readf(getStream(), kMsgDWindowAck + 4, &transferId, &status);
+    LOG_INFO("recv window transfer ack from \"%s\": id=%u status=%u", getName().c_str(), transferId, status);
+    return true;
+  }
+  return ClientProxy1_7::parseMessage(code);
 }

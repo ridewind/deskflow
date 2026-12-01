@@ -7,6 +7,7 @@
 
 #pragma once
 
+#include "deskflow/DragWindowInfo.h"
 #include "server/BaseClientProxy.h"
 
 namespace deskflow {
@@ -95,6 +96,8 @@ public:
   Returns true if the user is locked to the computer.
   */
   bool isLockedToComputer() const;
+  bool getActiveDragWindow(deskflow::DragWindowInfo &info) const;
+  bool cancelLocalWindowDrag(uint64_t hwnd);
 
   //@}
 

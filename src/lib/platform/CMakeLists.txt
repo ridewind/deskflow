@@ -68,6 +68,8 @@ if(WIN32)
     MSWindowsSession.h
     MSWindowsWatchdog.cpp
     MSWindowsWatchdog.h
+    MSWindowsWindowDragTracker.cpp
+    MSWindowsWindowDragTracker.h
   )
 elseif(APPLE)
   set(PLATFORM_SOURCES

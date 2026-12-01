@@ -30,6 +30,10 @@
 
 #include <Shlobj.h>
 #include <algorithm>
+#include <cctype>
+#include <cstdlib>
+#include <cwctype>
+#include <vector>
 #include <comutil.h>
 #include <string.h>
 
@@ -197,6 +201,9 @@ void MSWindowsComputer::enable()
 
     // watch jump zones
     m_hook.setMode(kHOOK_WATCH_JUMP_ZONE);
+
+    // track native window drags for cross-machine edge transfer
+    m_windowDragTracker.start();
   }
 }
 
@@ -209,6 +216,9 @@ void MSWindowsComputer::disable()
   m_desks->disable();
 
   if (m_isPrimary) {
+    // stop tracking native window drags
+    m_windowDragTracker.stop();
+
     // disable hooks
     m_hook.setMode(kHOOK_DISABLE);
 
@@ -687,6 +697,24 @@ void MSWindowsComputer::getCursorCenter(int32_t &x, int32_t &y) const
 {
   x = m_xCenter;
   y = m_yCenter;
+}
+
+bool MSWindowsComputer::getActiveDragWindow(deskflow::DragWindowInfo &info) const
+{
+  if (!m_isPrimary) {
+    return false;
+  }
+  return m_windowDragTracker.getActiveDragWindow(info);
+}
+
+bool MSWindowsComputer::cancelLocalWindowDrag(uint64_t hwnd)
+{
+  if (!m_isPrimary) {
+    return false;
+  }
+  const bool canceled = m_windowDragTracker.cancelLocalDrag(hwnd);
+  m_buttons[kButtonLeft] = false;
+  return canceled;
 }
 
 void MSWindowsComputer::fakeMouseButton(ButtonID id, bool press)
@@ -1428,18 +1456,195 @@ bool MSWindowsComputer::ignore() const
   return (m_mark != m_markReceived);
 }
 
+namespace {
+
+std::wstring toLowerWide(const std::wstring &input)
+{
+  std::wstring out = input;
+  std::transform(out.begin(), out.end(), out.begin(), [](wchar_t ch) {
+    return static_cast<wchar_t>(std::towlower(ch));
+  });
+  return out;
+}
+
+std::string wideToUtf8(const std::wstring &wide)
+{
+  if (wide.empty()) {
+    return {};
+  }
+  const int len = WideCharToMultiByte(
+      CP_UTF8, 0, wide.c_str(), static_cast<int>(wide.size()), nullptr, 0, nullptr, nullptr
+  );
+  if (len <= 0) {
+    return {};
+  }
+  std::string out(static_cast<size_t>(len), '\0');
+  WideCharToMultiByte(CP_UTF8, 0, wide.c_str(), static_cast<int>(wide.size()), out.data(), len, nullptr, nullptr);
+  return out;
+}
+
+std::vector<std::wstring> getExcludedDisplayTokens()
+{
+  std::vector<std::wstring> tokens;
+  if (const char *env = std::getenv("DESKFLOW_EXCLUDE_DISPLAY"); env != nullptr && env[0] != '\0') {
+    std::string raw(env);
+    std::string lowerRaw = raw;
+    std::transform(lowerRaw.begin(), lowerRaw.end(), lowerRaw.begin(), [](unsigned char ch) {
+      return static_cast<char>(std::tolower(ch));
+    });
+    if (lowerRaw == "none") {
+      return tokens;
+    }
+
+    size_t start = 0;
+    while (start <= raw.size()) {
+      size_t end = raw.find_first_of(",;", start);
+      if (end == std::string::npos) {
+        end = raw.size();
+      }
+      std::string piece = raw.substr(start, end - start);
+      while (!piece.empty() && std::isspace(static_cast<unsigned char>(piece.front()))) {
+        piece.erase(piece.begin());
+      }
+      while (!piece.empty() && std::isspace(static_cast<unsigned char>(piece.back()))) {
+        piece.pop_back();
+      }
+      if (!piece.empty()) {
+        const int wlen = MultiByteToWideChar(CP_UTF8, 0, piece.c_str(), static_cast<int>(piece.size()), nullptr, 0);
+        if (wlen > 0) {
+          std::wstring wpiece(static_cast<size_t>(wlen), L'\0');
+          MultiByteToWideChar(CP_UTF8, 0, piece.c_str(), static_cast<int>(piece.size()), wpiece.data(), wlen);
+          tokens.push_back(toLowerWide(wpiece));
+        }
+      }
+      start = end + 1;
+    }
+    return tokens;
+  }
+
+  tokens = {L"mttvdd", L"virtual display", L"iddsampledriver", L"parsec virtual", L"sudomaker"};
+  return tokens;
+}
+
+struct MonitorEnumContext
+{
+  std::vector<std::wstring> excludeTokens;
+  bool hasPhysical = false;
+  int32_t physicalCount = 0;
+  RECT physicalBounds = {0, 0, 0, 0};
+  bool hasPrimaryPhysical = false;
+  RECT primaryPhysicalRect = {0, 0, 0, 0};
+  RECT firstPhysicalRect = {0, 0, 0, 0};
+  bool hasVirtual = false;
+  RECT virtualRect = {0, 0, 0, 0};
+};
+
+BOOL CALLBACK enumPhysicalMonitorsProc(HMONITOR hMonitor, HDC, LPRECT, LPARAM lParam)
+{
+  auto *ctx = reinterpret_cast<MonitorEnumContext *>(lParam);
+  MONITORINFOEXW mi{};
+  mi.cbSize = sizeof(mi);
+  if (!GetMonitorInfoW(hMonitor, &mi)) {
+    return TRUE;
+  }
+
+  std::wstring adapterDesc;
+  std::wstring monitorDesc;
+  DISPLAY_DEVICEW adapter{};
+  adapter.cb = sizeof(adapter);
+  if (EnumDisplayDevicesW(mi.szDevice, 0, &adapter, 0)) {
+    monitorDesc = adapter.DeviceString;
+  }
+
+  for (DWORD idx = 0;; ++idx) {
+    DISPLAY_DEVICEW dev{};
+    dev.cb = sizeof(dev);
+    if (!EnumDisplayDevicesW(nullptr, idx, &dev, 0)) {
+      break;
+    }
+    if (wcscmp(dev.DeviceName, mi.szDevice) == 0) {
+      adapterDesc = dev.DeviceString;
+      break;
+    }
+  }
+
+  const std::wstring combinedLower = toLowerWide(
+      std::wstring(mi.szDevice) + L" " + adapterDesc + L" " + monitorDesc
+  );
+
+  bool isVirtual = false;
+  for (const auto &token : ctx->excludeTokens) {
+    if (!token.empty() && combinedLower.find(token) != std::wstring::npos) {
+      isVirtual = true;
+      break;
+    }
+  }
+
+  const RECT &r = mi.rcMonitor;
+  if (isVirtual) {
+    LOG_INFO(
+        "excluding virtual display %s (adapter=\"%s\", monitor=\"%s\") rect=%ld,%ld %ldx%ld",
+        wideToUtf8(mi.szDevice).c_str(), wideToUtf8(adapterDesc).c_str(), wideToUtf8(monitorDesc).c_str(), r.left,
+        r.top, r.right - r.left, r.bottom - r.top
+    );
+    if (!ctx->hasVirtual) {
+      ctx->hasVirtual = true;
+      ctx->virtualRect = r;
+    }
+    return TRUE;
+  }
+
+  if (!ctx->hasPhysical) {
+    ctx->hasPhysical = true;
+    ctx->physicalBounds = r;
+    ctx->firstPhysicalRect = r;
+  } else {
+    ctx->physicalBounds.left = std::min(ctx->physicalBounds.left, r.left);
+    ctx->physicalBounds.top = std::min(ctx->physicalBounds.top, r.top);
+    ctx->physicalBounds.right = std::max(ctx->physicalBounds.right, r.right);
+    ctx->physicalBounds.bottom = std::max(ctx->physicalBounds.bottom, r.bottom);
+  }
+
+  if ((mi.dwFlags & MONITORINFOF_PRIMARY) != 0) {
+    ctx->hasPrimaryPhysical = true;
+    ctx->primaryPhysicalRect = r;
+  }
+
+  ++ctx->physicalCount;
+  return TRUE;
+}
+
+} // namespace
+
 void MSWindowsComputer::updateComputerShape()
 {
-  // get shape and center
-  m_w = GetSystemMetrics(SM_CXVIRTUALSCREEN);
-  m_h = GetSystemMetrics(SM_CYVIRTUALSCREEN);
-  m_x = GetSystemMetrics(SM_XVIRTUALSCREEN);
-  m_y = GetSystemMetrics(SM_YVIRTUALSCREEN);
-  m_xCenter = GetSystemMetrics(SM_CXSCREEN) >> 1;
-  m_yCenter = GetSystemMetrics(SM_CYSCREEN) >> 1;
+  MonitorEnumContext ctx;
+  ctx.excludeTokens = getExcludedDisplayTokens();
+  EnumDisplayMonitors(nullptr, nullptr, &enumPhysicalMonitorsProc, reinterpret_cast<LPARAM>(&ctx));
 
-  // check for multiple monitors
-  m_multimon = (m_w != GetSystemMetrics(SM_CXSCREEN) || m_h != GetSystemMetrics(SM_CYSCREEN));
+  m_hasVirtualMonitor = ctx.hasVirtual;
+  m_virtualMonitorRect = ctx.virtualRect;
+
+  if (ctx.hasPhysical) {
+    m_x = static_cast<int32_t>(ctx.physicalBounds.left);
+    m_y = static_cast<int32_t>(ctx.physicalBounds.top);
+    m_w = static_cast<int32_t>(ctx.physicalBounds.right - ctx.physicalBounds.left);
+    m_h = static_cast<int32_t>(ctx.physicalBounds.bottom - ctx.physicalBounds.top);
+
+    const RECT &centerRect = ctx.hasPrimaryPhysical ? ctx.primaryPhysicalRect : ctx.firstPhysicalRect;
+    m_xCenter = static_cast<int32_t>(centerRect.left + ((centerRect.right - centerRect.left) >> 1));
+    m_yCenter = static_cast<int32_t>(centerRect.top + ((centerRect.bottom - centerRect.top) >> 1));
+    m_multimon = (ctx.physicalCount > 1);
+  } else {
+    LOG_WARN("no physical displays remained after virtual display filtering; falling back to virtual screen metrics");
+    m_w = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+    m_h = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+    m_x = GetSystemMetrics(SM_XVIRTUALSCREEN);
+    m_y = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    m_xCenter = GetSystemMetrics(SM_CXSCREEN) >> 1;
+    m_yCenter = GetSystemMetrics(SM_CYSCREEN) >> 1;
+    m_multimon = (m_w != GetSystemMetrics(SM_CXSCREEN) || m_h != GetSystemMetrics(SM_CYSCREEN));
+  }
 
   // tell the desks
   m_desks->setShape(m_x, m_y, m_w, m_h, m_xCenter, m_yCenter, m_multimon);
