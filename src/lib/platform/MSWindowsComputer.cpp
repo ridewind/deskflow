@@ -1599,10 +1599,10 @@ BOOL CALLBACK enumPhysicalMonitorsProc(HMONITOR hMonitor, HDC, LPRECT, LPARAM lP
     ctx->physicalBounds = r;
     ctx->firstPhysicalRect = r;
   } else {
-    ctx->physicalBounds.left = std::min(ctx->physicalBounds.left, r.left);
-    ctx->physicalBounds.top = std::min(ctx->physicalBounds.top, r.top);
-    ctx->physicalBounds.right = std::max(ctx->physicalBounds.right, r.right);
-    ctx->physicalBounds.bottom = std::max(ctx->physicalBounds.bottom, r.bottom);
+    ctx->physicalBounds.left = (std::min)(ctx->physicalBounds.left, r.left);
+    ctx->physicalBounds.top = (std::min)(ctx->physicalBounds.top, r.top);
+    ctx->physicalBounds.right = (std::max)(ctx->physicalBounds.right, r.right);
+    ctx->physicalBounds.bottom = (std::max)(ctx->physicalBounds.bottom, r.bottom);
   }
 
   if ((mi.dwFlags & MONITORINFOF_PRIMARY) != 0) {
