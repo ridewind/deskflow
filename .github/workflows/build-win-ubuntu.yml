@@ -153,11 +153,14 @@ jobs:
 
           cp build/bin/deskflow build/bin/deskflow-core "${BUNDLE}/bin/"
 
-          # Bundle Qt6 libraries and plugins
-          QT_LIB="${{ env.Qt6_DIR }}/lib"
-          QT_PLUGINS="${{ env.Qt6_DIR }}/plugins"
-          cp -a "${QT_LIB}"/libQt6*.so* "${BUNDLE}/lib/" 2>/dev/null || true
+          # Bundle Qt6 libraries and plugins (jurplel/install-qt-action exports QT_ROOT_DIR)
+          QT_BASE="${QT_ROOT_DIR:-${Qt6_DIR}}"
+          QT_LIB="${QT_BASE}/lib"
+          QT_PLUGINS="${QT_BASE}/plugins"
+          ls -la "${QT_LIB}"/libQt6Core.so*
+          cp -a "${QT_LIB}"/libQt6Core.so* "${QT_LIB}"/libQt6Gui.so* "${QT_LIB}"/libQt6Widgets.so*                 "${QT_LIB}"/libQt6Network.so* "${QT_LIB}"/libQt6DBus.so* "${QT_LIB}"/libQt6Svg*.so*                 "${QT_LIB}"/libQt6XcbQpa.so* "${QT_LIB}"/libQt6Wayland*.so* "${QT_LIB}"/libQt6OpenGL*.so*                 "${QT_LIB}"/libQt6Egl*.so* "${BUNDLE}/lib/" 2>/dev/null || true
           cp -a "${QT_LIB}"/libicu*.so* "${BUNDLE}/lib/" 2>/dev/null || true
+          test -f "${BUNDLE}/lib/libQt6Core.so.6" 
           for dir in platforms platformthemes tls imageformats wayland-shell-integration wayland-decoration-client wayland-graphics-integration-client xcbglintegrations; do
             if [ -d "${QT_PLUGINS}/${dir}" ]; then
               cp -a "${QT_PLUGINS}/${dir}" "${BUNDLE}/qt-plugins/"
