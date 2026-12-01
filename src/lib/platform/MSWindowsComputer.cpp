@@ -1036,7 +1036,7 @@ bool MSWindowsComputer::injectWindowInput(
     }
     std::vector<INPUT> inputs;
     inputs.reserve(static_cast<size_t>(text.size()) * 2);
-    const char16_t *utf16 = text.utf16();
+    const auto *utf16 = text.utf16();
     for (qsizetype i = 0; i < text.size(); ++i) {
       INPUT down{};
       down.type = INPUT_KEYBOARD;
