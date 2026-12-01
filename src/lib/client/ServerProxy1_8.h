@@ -18,6 +18,7 @@ class ServerProxy1_8 : public ServerProxy1_7
 public:
   ServerProxy1_8(Client *client, deskflow::IStream *stream, IEventQueue *events);
   ~ServerProxy1_8() override = default;
+  void sendWindowInput(uint32_t transferId, const std::string &inputJson) override;
 
 protected:
   ConnectionResult parseHandshakeMessage(const uint8_t *code) override;

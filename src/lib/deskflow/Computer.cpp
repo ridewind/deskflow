@@ -395,6 +395,22 @@ bool Computer::cancelLocalWindowDrag(uint64_t hwnd)
   return m_computer->cancelLocalWindowDrag(hwnd);
 }
 
+bool Computer::moveWindowToVirtualMonitor(uint64_t hwnd, int32_t &outX, int32_t &outY, int32_t &outW, int32_t &outH)
+{
+  if (!m_isPrimary || m_computer == nullptr) {
+    return false;
+  }
+  return m_computer->moveWindowToVirtualMonitor(hwnd, outX, outY, outW, outH);
+}
+
+bool Computer::injectWindowInput(uint64_t hwnd, int32_t winX, int32_t winY, const std::string &inputJson)
+{
+  if (!m_isPrimary || m_computer == nullptr) {
+    return false;
+  }
+  return m_computer->injectWindowInput(hwnd, winX, winY, inputJson);
+}
+
 KeyModifierMask Computer::getActiveModifiers() const
 {
   return m_computer->getActiveModifiers();

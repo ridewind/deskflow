@@ -217,6 +217,7 @@ private:
   // returns true iff mouse should be locked to the current m_computer
   // according to this object or the primary client.
   bool isLockedToComputer() const;
+  void handleWindowInput(uint32_t transferId, const std::string &inputJson);
 
   // returns the jump zone of the client
   int32_t getJumpZoneSize(const BaseClientProxy *) const;
@@ -468,5 +469,14 @@ private:
   bool m_defaultLockToComputerState = false;
   bool m_disableLockToComputer = false;
   bool m_enableClipboard = true;
+  struct TransferredWindow
+  {
+    uint64_t hwnd = 0;
+    int32_t vx = 0;
+    int32_t vy = 0;
+    int32_t vw = 0;
+    int32_t vh = 0;
+  };
   uint32_t m_nextWindowTransferId = 1;
+  std::map<uint32_t, TransferredWindow> m_transferredWindows;
 };

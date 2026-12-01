@@ -50,6 +50,7 @@ const char *const kMsgDSecureInputNotification = "SECN%s";
 const char *const kMsgDLanguageSynchronisation = "LSYN%s";
 const char *const kMsgDWindowTransfer = "DWTR%4i%4i%2i%2i%s";
 const char *const kMsgDWindowAck = "DWAK%4i%1i";
+const char *const kMsgDWindowInput = "DWIP%4i%s";
 const char *const kMsgQInfo = "QINF";
 const char *const kMsgEIncompatible = "EICV%2i%2i";
 const char *const kMsgEBusy = "EBSY";

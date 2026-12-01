@@ -94,6 +94,10 @@ public:
   void getCursorCenter(int32_t &x, int32_t &y) const override;
   bool getActiveDragWindow(deskflow::DragWindowInfo &info) const override;
   bool cancelLocalWindowDrag(uint64_t hwnd) override;
+  bool moveWindowToVirtualMonitor(
+      uint64_t hwnd, int32_t &outX, int32_t &outY, int32_t &outW, int32_t &outH
+  ) override;
+  bool injectWindowInput(uint64_t hwnd, int32_t winX, int32_t winY, const std::string &inputJson) override;
 
   // ISecondaryComputer overrides
   void fakeMouseButton(ButtonID id, bool press) override;
@@ -342,4 +346,5 @@ private:
   MSWindowsWindowDragTracker m_windowDragTracker;
   RECT m_virtualMonitorRect = {0, 0, 0, 0};
   bool m_hasVirtualMonitor = false;
+  std::map<uint64_t, RECT> m_transferredOrigRects;
 };

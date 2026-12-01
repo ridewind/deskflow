@@ -9,6 +9,7 @@
 #include "deskflow/ProtocolUtil.h"
 
 #include "ClientProxy1_8.h"
+#include "server/Server.h"
 
 #include <cstring>
 
@@ -70,6 +71,15 @@ bool ClientProxy1_8::parseMessage(const uint8_t *code)
     uint8_t status = 0;
     ProtocolUtil::readf(getStream(), kMsgDWindowAck + 4, &transferId, &status);
     LOG_INFO("recv window transfer ack from \"%s\": id=%u status=%u", getName().c_str(), transferId, status);
+    return true;
+  }
+  if (memcmp(code, kMsgDWindowInput, 4) == 0) {
+    uint32_t transferId = 0;
+    std::string inputJson;
+    ProtocolUtil::readf(getStream(), kMsgDWindowInput + 4, &transferId, &inputJson);
+    if (m_server != nullptr) {
+      m_server->handleWindowInput(transferId, inputJson);
+    }
     return true;
   }
   return ClientProxy1_7::parseMessage(code);

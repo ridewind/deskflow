@@ -34,6 +34,9 @@
 #include <cstdlib>
 #include <cwctype>
 #include <vector>
+
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <comutil.h>
 #include <string.h>
 
@@ -715,6 +718,208 @@ bool MSWindowsComputer::cancelLocalWindowDrag(uint64_t hwnd)
   const bool canceled = m_windowDragTracker.cancelLocalDrag(hwnd);
   m_buttons[kButtonLeft] = false;
   return canceled;
+}
+
+bool MSWindowsComputer::moveWindowToVirtualMonitor(
+    uint64_t hwndValue, int32_t &outX, int32_t &outY, int32_t &outW, int32_t &outH
+)
+{
+  if (!m_isPrimary || !m_hasVirtualMonitor) {
+    LOG_WARN("cannot move window to virtual monitor: hasVirtualMonitor=%d", m_hasVirtualMonitor ? 1 : 0);
+    return false;
+  }
+
+  HWND target = reinterpret_cast<HWND>(static_cast<uintptr_t>(hwndValue));
+  if (target == nullptr || !IsWindow(target)) {
+    return false;
+  }
+
+  RECT origRect{};
+  if (!GetWindowRect(target, &origRect)) {
+    return false;
+  }
+  m_transferredOrigRects[hwndValue] = origRect;
+
+  if (IsZoomed(target)) {
+    ShowWindow(target, SW_RESTORE);
+    GetWindowRect(target, &origRect);
+  }
+
+  const int32_t vLeft = static_cast<int32_t>(m_virtualMonitorRect.left);
+  const int32_t vTop = static_cast<int32_t>(m_virtualMonitorRect.top);
+  const int32_t vWidth = static_cast<int32_t>(m_virtualMonitorRect.right - m_virtualMonitorRect.left);
+  const int32_t vHeight = static_cast<int32_t>(m_virtualMonitorRect.bottom - m_virtualMonitorRect.top);
+
+  const int32_t winW = (std::min)(static_cast<int32_t>(origRect.right - origRect.left), (std::max)(vWidth - 32, 320));
+  const int32_t winH = (std::min)(static_cast<int32_t>(origRect.bottom - origRect.top), (std::max)(vHeight - 32, 240));
+  const int32_t targetX = vLeft + 16;
+  const int32_t targetY = vTop + 16;
+
+  SetWindowPos(target, HWND_TOP, targetX, targetY, winW, winH, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+
+  RECT finalRect{};
+  if (GetWindowRect(target, &finalRect)) {
+    outX = static_cast<int32_t>(finalRect.left);
+    outY = static_cast<int32_t>(finalRect.top);
+    outW = static_cast<int32_t>(finalRect.right - finalRect.left);
+    outH = static_cast<int32_t>(finalRect.bottom - finalRect.top);
+  } else {
+    outX = targetX;
+    outY = targetY;
+    outW = winW;
+    outH = winH;
+  }
+
+  LOG_INFO(
+      "moved window hwnd=0x%llx into virtual monitor rect=%d,%d %dx%d",
+      static_cast<unsigned long long>(hwndValue), outX, outY, outW, outH
+  );
+  return true;
+}
+
+bool MSWindowsComputer::injectWindowInput(
+    uint64_t hwndValue, int32_t winX, int32_t winY, const std::string &inputJson
+)
+{
+  if (!m_isPrimary) {
+    return false;
+  }
+
+  const QJsonDocument doc = QJsonDocument::fromJson(QByteArray::fromStdString(inputJson));
+  if (!doc.isObject()) {
+    return false;
+  }
+  const QJsonObject obj = doc.object();
+  const QString eventType = obj.value("event").toString();
+
+  HWND target = reinterpret_cast<HWND>(static_cast<uintptr_t>(hwndValue));
+  int32_t baseX = winX;
+  int32_t baseY = winY;
+  if (target != nullptr && IsWindow(target)) {
+    RECT r{};
+    if (GetWindowRect(target, &r)) {
+      baseX = static_cast<int32_t>(r.left);
+      baseY = static_cast<int32_t>(r.top);
+    }
+  }
+
+  auto toAbsVirtualDesktop = [](int32_t px, int32_t py, LONG &outDx, LONG &outDy) {
+    const int32_t vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+    const int32_t vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    const int32_t vw = (std::max)(GetSystemMetrics(SM_CXVIRTUALSCREEN), 1);
+    const int32_t vh = (std::max)(GetSystemMetrics(SM_CYVIRTUALSCREEN), 1);
+    outDx = static_cast<LONG>(((static_cast<int64_t>(px - vx) * 65535) + (vw / 2)) / (std::max)(vw - 1, 1));
+    outDy = static_cast<LONG>(((static_cast<int64_t>(py - vy) * 65535) + (vh / 2)) / (std::max)(vh - 1, 1));
+  };
+
+  if (eventType == "mouse_move") {
+    const int32_t relX = obj.value("x").toInt();
+    const int32_t relY = obj.value("y").toInt();
+    INPUT input{};
+    input.type = INPUT_MOUSE;
+    toAbsVirtualDesktop(baseX + relX, baseY + relY, input.mi.dx, input.mi.dy);
+    input.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
+    input.mi.dwExtraInfo = MSWindowsHook::kInjectedExtraInfoMagic;
+    SendInput(1, &input, sizeof(INPUT));
+    return true;
+  }
+
+  if (eventType == "mouse_button") {
+    const int32_t relX = obj.value("x").toInt();
+    const int32_t relY = obj.value("y").toInt();
+    const int button = obj.value("button").toInt();
+    const bool down = obj.value("down").toBool();
+
+    if (down && target != nullptr && IsWindow(target)) {
+      SetForegroundWindow(target);
+    }
+
+    INPUT inputs[2]{};
+    inputs[0].type = INPUT_MOUSE;
+    toAbsVirtualDesktop(baseX + relX, baseY + relY, inputs[0].mi.dx, inputs[0].mi.dy);
+    inputs[0].mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
+    inputs[0].mi.dwExtraInfo = MSWindowsHook::kInjectedExtraInfoMagic;
+
+    inputs[1].type = INPUT_MOUSE;
+    inputs[1].mi.dwExtraInfo = MSWindowsHook::kInjectedExtraInfoMagic;
+    switch (button) {
+    case 1:
+      inputs[1].mi.dwFlags = down ? MOUSEEVENTF_LEFTDOWN : MOUSEEVENTF_LEFTUP;
+      break;
+    case 2:
+      inputs[1].mi.dwFlags = down ? MOUSEEVENTF_MIDDLEDOWN : MOUSEEVENTF_MIDDLEUP;
+      break;
+    case 3:
+      inputs[1].mi.dwFlags = down ? MOUSEEVENTF_RIGHTDOWN : MOUSEEVENTF_RIGHTUP;
+      break;
+    case 4:
+      inputs[1].mi.dwFlags = down ? MOUSEEVENTF_XDOWN : MOUSEEVENTF_XUP;
+      inputs[1].mi.mouseData = XBUTTON1;
+      break;
+    case 5:
+      inputs[1].mi.dwFlags = down ? MOUSEEVENTF_XDOWN : MOUSEEVENTF_XUP;
+      inputs[1].mi.mouseData = XBUTTON2;
+      break;
+    default:
+      return false;
+    }
+
+    SendInput(2, inputs, sizeof(INPUT));
+    return true;
+  }
+
+  if (eventType == "mouse_wheel") {
+    const int32_t relX = obj.value("x").toInt();
+    const int32_t relY = obj.value("y").toInt();
+    const int32_t dx = obj.value("dx").toInt();
+    const int32_t dy = obj.value("dy").toInt();
+
+    INPUT moveIn{};
+    moveIn.type = INPUT_MOUSE;
+    toAbsVirtualDesktop(baseX + relX, baseY + relY, moveIn.mi.dx, moveIn.mi.dy);
+    moveIn.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
+    moveIn.mi.dwExtraInfo = MSWindowsHook::kInjectedExtraInfoMagic;
+    SendInput(1, &moveIn, sizeof(INPUT));
+
+    if (dy != 0) {
+      INPUT wheel{};
+      wheel.type = INPUT_MOUSE;
+      wheel.mi.dwFlags = MOUSEEVENTF_WHEEL;
+      wheel.mi.mouseData = static_cast<DWORD>(dy);
+      wheel.mi.dwExtraInfo = MSWindowsHook::kInjectedExtraInfoMagic;
+      SendInput(1, &wheel, sizeof(INPUT));
+    }
+    if (dx != 0) {
+      INPUT hwheel{};
+      hwheel.type = INPUT_MOUSE;
+      hwheel.mi.dwFlags = MOUSEEVENTF_HWHEEL;
+      hwheel.mi.mouseData = static_cast<DWORD>(dx);
+      hwheel.mi.dwExtraInfo = MSWindowsHook::kInjectedExtraInfoMagic;
+      SendInput(1, &hwheel, sizeof(INPUT));
+    }
+    return true;
+  }
+
+  if (eventType == "key") {
+    const uint16_t vk = static_cast<uint16_t>(obj.value("vk").toInt());
+    const bool down = obj.value("down").toBool();
+    if (vk == 0) {
+      return false;
+    }
+    if (down && target != nullptr && IsWindow(target)) {
+      SetForegroundWindow(target);
+    }
+    INPUT input{};
+    input.type = INPUT_KEYBOARD;
+    input.ki.wVk = vk;
+    input.ki.wScan = static_cast<WORD>(MapVirtualKeyW(vk, MAPVK_VK_TO_VSC));
+    input.ki.dwFlags = down ? 0 : KEYEVENTF_KEYUP;
+    input.ki.dwExtraInfo = MSWindowsHook::kInjectedExtraInfoMagic;
+    SendInput(1, &input, sizeof(INPUT));
+    return true;
+  }
+
+  return false;
 }
 
 void MSWindowsComputer::fakeMouseButton(ButtonID id, bool press)

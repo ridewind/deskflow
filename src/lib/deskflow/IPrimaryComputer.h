@@ -188,5 +188,28 @@ public:
     return false;
   }
 
+  //! Move a top-level window into the excluded virtual monitor (Windows primary only)
+  virtual bool moveWindowToVirtualMonitor(
+      uint64_t hwnd, int32_t &outX, int32_t &outY, int32_t &outW, int32_t &outH
+  )
+  {
+    (void)hwnd;
+    (void)outX;
+    (void)outY;
+    (void)outW;
+    (void)outH;
+    return false;
+  }
+
+  //! Inject reverse mouse/keyboard input into a transferred window with anti-loop magic tag
+  virtual bool injectWindowInput(uint64_t hwnd, int32_t winX, int32_t winY, const std::string &inputJson)
+  {
+    (void)hwnd;
+    (void)winX;
+    (void)winY;
+    (void)inputJson;
+    return false;
+  }
+
   //@}
 };

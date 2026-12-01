@@ -149,18 +149,25 @@ jobs:
       - name: Assemble Self-Contained Portable Bundle
         run: |
           BUNDLE="deskflow-${{ env.DESKFLOW_PACKAGE_VERSION }}-ubuntu-24.04-x86_64-portable"
-          mkdir -p "${BUNDLE}/bin" "${BUNDLE}/lib" "${BUNDLE}/qt-plugins"
+          mkdir -p "${BUNDLE}/bin" "${BUNDLE}/lib" "${BUNDLE}/qt-plugins" "${BUNDLE}/share/deskflow/translations" "${BUNDLE}/bin/translations"
 
           cp build/bin/deskflow build/bin/deskflow-core "${BUNDLE}/bin/"
+
+          # Bundle Deskflow & Qt6 translations (for Chinese UI)
+          find build -name "*.qm" -exec cp -a {} "${BUNDLE}/share/deskflow/translations/" \; 2>/dev/null || true
+          find build -name "*.qm" -exec cp -a {} "${BUNDLE}/bin/translations/" \; 2>/dev/null || true
 
           # Bundle Qt6 libraries and plugins (jurplel/install-qt-action exports QT_ROOT_DIR)
           QT_BASE="${QT_ROOT_DIR:-${Qt6_DIR}}"
           QT_LIB="${QT_BASE}/lib"
           QT_PLUGINS="${QT_BASE}/plugins"
           ls -la "${QT_LIB}"/libQt6Core.so*
-          cp -a "${QT_LIB}"/libQt6Core.so* "${QT_LIB}"/libQt6Gui.so* "${QT_LIB}"/libQt6Widgets.so*                 "${QT_LIB}"/libQt6Network.so* "${QT_LIB}"/libQt6DBus.so* "${QT_LIB}"/libQt6Svg*.so*                 "${QT_LIB}"/libQt6XcbQpa.so* "${QT_LIB}"/libQt6Wayland*.so* "${QT_LIB}"/libQt6OpenGL*.so*                 "${QT_LIB}"/libQt6Egl*.so* "${BUNDLE}/lib/" 2>/dev/null || true
+          cp -a "${QT_LIB}"/libQt6Core.so* "${QT_LIB}"/libQt6Gui.so* "${QT_LIB}"/libQt6Widgets.so* \
+                "${QT_LIB}"/libQt6Network.so* "${QT_LIB}"/libQt6DBus.so* "${QT_LIB}"/libQt6Svg*.so* \
+                "${QT_LIB}"/libQt6XcbQpa.so* "${QT_LIB}"/libQt6Wayland*.so* "${QT_LIB}"/libQt6OpenGL*.so* \
+                "${QT_LIB}"/libQt6Egl*.so* "${BUNDLE}/lib/" 2>/dev/null || true
           cp -a "${QT_LIB}"/libicu*.so* "${BUNDLE}/lib/" 2>/dev/null || true
-          test -f "${BUNDLE}/lib/libQt6Core.so.6" 
+          test -f "${BUNDLE}/lib/libQt6Core.so.6"
           for dir in platforms platformthemes tls imageformats wayland-shell-integration wayland-decoration-client wayland-graphics-integration-client xcbglintegrations; do
             if [ -d "${QT_PLUGINS}/${dir}" ]; then
               cp -a "${QT_PLUGINS}/${dir}" "${BUNDLE}/qt-plugins/"
@@ -173,7 +180,9 @@ jobs:
 
           # Set RPATH so binaries and bundled libs resolve relative to $ORIGIN
           for bin in "${BUNDLE}/bin/"*; do
-            patchelf --set-rpath '$ORIGIN/../lib' "$bin"
+            if [ -f "$bin" ]; then
+              patchelf --set-rpath '$ORIGIN/../lib' "$bin"
+            fi
           done
           for so in "${BUNDLE}/lib/"*.so*; do
             if [ -f "$so" ] && [ ! -L "$so" ]; then
@@ -187,6 +196,7 @@ jobs:
           DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
           export LD_LIBRARY_PATH="${DIR}/lib:${LD_LIBRARY_PATH:-}"
           export QT_PLUGIN_PATH="${DIR}/qt-plugins"
+          export XDG_DATA_DIRS="${DIR}/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
           export PATH="${DIR}/bin:${PATH}"
           exec "${DIR}/bin/deskflow" "$@"
           EOF
@@ -198,6 +208,7 @@ jobs:
           DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
           export LD_LIBRARY_PATH="${DIR}/lib:${LD_LIBRARY_PATH:-}"
           export QT_PLUGIN_PATH="${DIR}/qt-plugins"
+          export XDG_DATA_DIRS="${DIR}/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
           export PATH="${DIR}/bin:${PATH}"
           exec "${DIR}/bin/deskflow-core" "$@"
           EOF
@@ -211,3 +222,37 @@ jobs:
         with:
           name: package-${{ env.PACKAGE_PREFIX }}-ubuntu-24.04-portable
           path: ${{ github.workspace }}/deskflow-*-ubuntu-24.04-x86_64-portable.tar.gz
+
+  sidecar-windows-x64:
+    name: sidecar-windows-x64
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build Rust Sidecar (Windows)
+        working-directory: sidecar
+        run: cargo build --release
+      - name: Upload Windows Sidecar
+        uses: actions/upload-artifact@v7
+        with:
+          name: sidecar-windows-x64
+          path: sidecar/target/release/deskflow-window-sidecar.exe
+
+  sidecar-linux-x64:
+    name: sidecar-ubuntu-24.04-x64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux Windowing Deps
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libx11-dev libxcursor-dev libxrandr-dev libxi-dev libxkbcommon-dev libwayland-dev pkg-config
+      - name: Build Rust Sidecar (Linux)
+        working-directory: sidecar
+        run: cargo build --release
+      - name: Upload Linux Sidecar
+        uses: actions/upload-artifact@v7
+        with:
+          name: sidecar-linux-x64
+          path: sidecar/target/release/deskflow-window-sidecar

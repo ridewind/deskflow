@@ -14,6 +14,7 @@
 #include "deskflow/Computer.h"
 #include "deskflow/DeskflowException.h"
 #include "deskflow/DragWindowInfo.h"
+#include "deskflow/WindowSidecarClient.h"
 #include "deskflow/IPlatformComputer.h"
 #include "deskflow/OptionTypes.h"
 #include "deskflow/PacketStreamFilter.h"
@@ -363,6 +364,27 @@ bool Server::isLockedToComputerServer() const
 {
   // locked if scroll-lock is toggled on
   return m_lockedToComputer;
+}
+
+void Server::handleWindowInput(uint32_t transferId, const std::string &inputJson)
+{
+  auto it = m_transferredWindows.find(transferId);
+  if (it == m_transferredWindows.end()) {
+    LOG_DEBUG("ignoring window input for unknown transferId=%u", transferId);
+    return;
+  }
+
+  if (inputJson.find("\"window_closed\"") != std::string::npos) {
+    const std::string stopReq =
+        std::string("{\"cmd\":\"stop_stream\",\"transferId\":") + std::to_string(transferId) + "}";
+    std::string reply;
+    deskflow::WindowSidecarClient::sendCommandAndReadReply(24810, stopReq, reply, 150);
+    m_transferredWindows.erase(it);
+    LOG_INFO("stopped stream for closed proxy window transferId=%u", transferId);
+    return;
+  }
+
+  m_primaryClient->injectWindowInput(it->second.hwnd, it->second.vx, it->second.vy, inputJson);
 }
 
 bool Server::isLockedToComputer() const
@@ -1702,8 +1724,31 @@ bool Server::onMouseMovePrimary(int32_t x, int32_t y)
       if (m_primaryClient->getActiveDragWindow(dragInfo)) {
         m_primaryClient->cancelLocalWindowDrag(dragInfo.hwnd);
 
+        int32_t vx = dragInfo.x;
+        int32_t vy = dragInfo.y;
+        int32_t vw = dragInfo.width;
+        int32_t vh = dragInfo.height;
+        const bool movedToVirtual =
+            m_primaryClient->moveWindowToVirtualMonitor(dragInfo.hwnd, vx, vy, vw, vh);
+
         const uint32_t transferId = m_nextWindowTransferId++;
-        const uint32_t flags = 0x1u; // Phase 1 signaling test flag
+        const uint32_t flags = movedToVirtual ? 0x2u : 0x1u;
+
+        // Notify local Windows Rust sidecar on 127.0.0.1:24810 to start streaming this window
+        uint16_t streamPort = 24820;
+        const std::string sidecarReq =
+            std::string("{\"cmd\":\"start_stream\",\"transferId\":") + std::to_string(transferId) +
+            ",\"hwnd\":" + std::to_string(dragInfo.hwnd) + ",\"x\":" + std::to_string(vx) +
+            ",\"y\":" + std::to_string(vy) + ",\"w\":" + std::to_string(vw) +
+            ",\"h\":" + std::to_string(vh) + ",\"dpi\":" + std::to_string(dragInfo.dpi) + "}";
+        std::string sidecarReply;
+        if (deskflow::WindowSidecarClient::sendCommandAndReadReply(24810, sidecarReq, sidecarReply, 250)) {
+          LOG_INFO("windows sidecar start_stream reply: %s", sidecarReply.c_str());
+        } else {
+          LOG_WARN("windows sidecar not reachable on 127.0.0.1:24810 (continuing with signaling only)");
+        }
+
+        m_transferredWindows[transferId] = TransferredWindow{dragInfo.hwnd, vx, vy, vw, vh};
 
         std::string escapedTitle;
         escapedTitle.reserve(dragInfo.title.size());
@@ -1736,8 +1781,10 @@ bool Server::onMouseMovePrimary(int32_t x, int32_t y)
         std::snprintf(hexHwnd, sizeof(hexHwnd), "0x%llx", static_cast<unsigned long long>(dragInfo.hwnd));
         const std::string metadataJson =
             std::string("{\"hwnd\":\"") + hexHwnd + "\",\"title\":\"" + escapedTitle +
-            "\",\"w\":" + std::to_string(dragInfo.width) + ",\"h\":" + std::to_string(dragInfo.height) +
-            ",\"dpi\":" + std::to_string(dragInfo.dpi) + ",\"port\":0,\"phase\":1}";
+            "\",\"w\":" + std::to_string(vw) + ",\"h\":" + std::to_string(vh) +
+            ",\"vx\":" + std::to_string(vx) + ",\"vy\":" + std::to_string(vy) +
+            ",\"dpi\":" + std::to_string(dragInfo.dpi) + ",\"port\":" + std::to_string(streamPort) +
+            ",\"phase\":2}";
 
         LOG_INFO(
             "window drag hit right edge -> \"%s\": id=%u hwnd=%s title=\"%s\" size=%dx%d dpi=%u entry=(%d,%d)",

@@ -14,6 +14,7 @@
 #include "base/EventTypes.h"
 #include "common/Enums.h"
 #include "deskflow/IClipboard.h"
+#include "deskflow/WindowSidecarClient.h"
 #include "net/NetworkAddress.h"
 
 #include <climits>
@@ -221,6 +222,7 @@ private:
   void handleResume();
   void sendClipboardThread(void *);
   void bindNetworkInterface(IDataSocket *socket) const;
+  void handleWindowInputFromSidecar(const Event &event);
 
 private:
   std::string m_name;
@@ -247,4 +249,5 @@ private:
   int32_t m_relativeRestoreY = 0;
   size_t m_maximumClipboardSize = INT_MAX;
   size_t m_resolvedAddressesCount = 0;
+  deskflow::WindowSidecarClient m_sidecarClient;
 };

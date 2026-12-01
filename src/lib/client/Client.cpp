@@ -30,6 +30,8 @@
 #include "net/SecureSocket.h"
 #include "net/TCPSocket.h"
 
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QMetaEnum>
 
 #include <cstdlib>
@@ -176,6 +178,15 @@ void Client::handshakeComplete()
   sendEvent(EventTypes::ClientConnected);
 }
 
+namespace {
+class SidecarInputEventData : public EventData
+{
+public:
+  explicit SidecarInputEventData(std::string line) : m_line(std::move(line)) {}
+  std::string m_line;
+};
+} // namespace
+
 void Client::handleWindowTransfer(
     uint32_t transferId, uint32_t flags, int16_t entryX, int16_t entryY, const std::string &metadataJson
 )
@@ -184,6 +195,53 @@ void Client::handleWindowTransfer(
       "window transfer received on client \"%s\": id=%u flags=0x%x entry=(%d,%d) meta=%s", m_name.c_str(),
       transferId, flags, entryX, entryY, metadataJson.c_str()
   );
+
+  const QJsonDocument doc = QJsonDocument::fromJson(QByteArray::fromStdString(metadataJson));
+  if (!doc.isObject()) {
+    return;
+  }
+  const QJsonObject meta = doc.object();
+  const int port = meta.value("port").toInt(0);
+  if (port <= 0) {
+    return;
+  }
+
+  QJsonObject req;
+  req.insert("cmd", "open_window");
+  req.insert("transferId", static_cast<int>(transferId));
+  req.insert("host", QString::fromStdString(m_serverAddress.getHostname()));
+  req.insert("port", port);
+  req.insert("title", meta.value("title").toString("Remote Window"));
+  req.insert("w", meta.value("w").toInt(800));
+  req.insert("h", meta.value("h").toInt(600));
+  req.insert("entryX", static_cast<int>(entryX));
+  req.insert("entryY", static_cast<int>(entryY));
+
+  const std::string line = QJsonDocument(req).toJson(QJsonDocument::Compact).toStdString();
+  if (!m_sidecarClient.sendPersistentLine(24811, line, [this](const std::string &evLine) {
+        if (m_events != nullptr) {
+          m_events->addEvent(Event(EventTypes::ClientWindowInputReady, this, new SidecarInputEventData(evLine)));
+        }
+      })) {
+    LOG_WARN("ubuntu sidecar not reachable on 127.0.0.1:24811 (start deskflow-window-sidecar --mode client)");
+  }
+}
+
+void Client::handleWindowInputFromSidecar(const Event &event)
+{
+  const auto *data = static_cast<const SidecarInputEventData *>(event.getDataObject());
+  if (data == nullptr || m_server == nullptr) {
+    return;
+  }
+  const QJsonDocument doc = QJsonDocument::fromJson(QByteArray::fromStdString(data->m_line));
+  if (!doc.isObject()) {
+    return;
+  }
+  const uint32_t transferId = static_cast<uint32_t>(doc.object().value("transferId").toInt(0));
+  if (transferId == 0) {
+    return;
+  }
+  m_server->sendWindowInput(transferId, data->m_line);
 }
 
 bool Client::isConnected() const
@@ -457,6 +515,9 @@ void Client::setupConnection()
   m_events->addHandler(EventTypes::ClientDisconnectRequested, m_stream->getEventTarget(), [this](const auto &e) {
     handleDisconnectRequested(e);
   });
+  m_events->addHandler(EventTypes::ClientWindowInputReady, this, [this](const auto &e) {
+    handleWindowInputFromSidecar(e);
+  });
   m_events->addHandler(EventTypes::SocketDisconnected, m_stream->getEventTarget(), [this](const auto &) {
     handleDisconnected();
   });
@@ -517,6 +578,10 @@ void Client::setupTimer()
 
 void Client::cleanup()
 {
+  m_sidecarClient.disconnect();
+  if (m_events != nullptr) {
+    m_events->removeHandler(EventTypes::ClientWindowInputReady, this);
+  }
   m_connectOnResume = false;
   cleanupTimer();
   cleanupComputer();

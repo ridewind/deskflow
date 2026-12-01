@@ -254,6 +254,8 @@ public:
   void getCursorCenter(int32_t &x, int32_t &y) const;
   bool getActiveDragWindow(DragWindowInfo &info) const;
   bool cancelLocalWindowDrag(uint64_t hwnd);
+  bool moveWindowToVirtualMonitor(uint64_t hwnd, int32_t &outX, int32_t &outY, int32_t &outW, int32_t &outH);
+  bool injectWindowInput(uint64_t hwnd, int32_t winX, int32_t winY, const std::string &inputJson);
 
   //! Get the active modifiers
   /*!

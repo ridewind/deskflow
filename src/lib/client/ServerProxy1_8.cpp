@@ -121,3 +121,8 @@ void ServerProxy1_8::handleWindowTransfer()
   const uint8_t statusOk = 0;
   ProtocolUtil::writef(getStream(), kMsgDWindowAck, transferId, statusOk);
 }
+
+void ServerProxy1_8::sendWindowInput(uint32_t transferId, const std::string &inputJson)
+{
+  ProtocolUtil::writef(getStream(), kMsgDWindowInput, transferId, &inputJson);
+}

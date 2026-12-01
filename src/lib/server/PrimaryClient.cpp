@@ -79,6 +79,18 @@ bool PrimaryClient::cancelLocalWindowDrag(uint64_t hwnd)
   return m_computer->cancelLocalWindowDrag(hwnd);
 }
 
+bool PrimaryClient::moveWindowToVirtualMonitor(
+    uint64_t hwnd, int32_t &outX, int32_t &outY, int32_t &outW, int32_t &outH
+)
+{
+  return m_computer->moveWindowToVirtualMonitor(hwnd, outX, outY, outW, outH);
+}
+
+bool PrimaryClient::injectWindowInput(uint64_t hwnd, int32_t winX, int32_t winY, const std::string &inputJson)
+{
+  return m_computer->injectWindowInput(hwnd, winX, winY, inputJson);
+}
+
 void *PrimaryClient::getEventTarget() const
 {
   return m_computer->getEventTarget();

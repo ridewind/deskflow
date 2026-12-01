@@ -1168,6 +1168,9 @@ extern const char *const kMsgDWindowTransfer;
 //! Window transfer acknowledgment (Secondary -> Primary): "DWAK%4i%1i"
 extern const char *const kMsgDWindowAck;
 
+//! Reverse window input event (Secondary -> Primary): "DWIP%4i%s"
+extern const char *const kMsgDWindowInput;
+
 /** @} */ // end of protocol_system group
 
 /** @} */ // end of protocol_data group

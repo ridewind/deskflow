@@ -50,6 +50,11 @@ public:
   void onInfoChanged();
   bool onGrabClipboard(ClipboardID);
   void onClipboardChanged(ClipboardID, const IClipboard *);
+  virtual void sendWindowInput(uint32_t transferId, const std::string &inputJson)
+  {
+    (void)transferId;
+    (void)inputJson;
+  }
 
   //@}
 

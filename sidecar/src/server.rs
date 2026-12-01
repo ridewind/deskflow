@@ -1,0 +1,258 @@
+use crate::capture_win::WindowCapturer;
+use crate::protocol::{
+    write_frame, DirtyTile, ServerControlRequest, ServerControlResponse, TILE_SIZE,
+};
+use std::collections::HashMap;
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+#[derive(Clone)]
+struct StreamSession {
+    transfer_id: u32,
+    hwnd: u64,
+    x: i32,
+    y: i32,
+    w: u32,
+    h: u32,
+    stop: Arc<AtomicBool>,
+}
+
+type SessionMap = Arc<Mutex<HashMap<u32, StreamSession>>>;
+
+pub fn run_server(control_addr: &str, stream_addr: &str) -> io::Result<()> {
+    let sessions: SessionMap = Arc::new(Mutex::new(HashMap::new()));
+    let stream_listener = TcpListener::bind(stream_addr)?;
+    let stream_port = stream_listener.local_addr()?.port();
+    eprintln!("[sidecar-server] stream listener bound on {stream_addr} (port {stream_port})");
+
+    let sessions_for_stream = Arc::clone(&sessions);
+    thread::spawn(move || {
+        for incoming in stream_listener.incoming() {
+            match incoming {
+                Ok(stream) => {
+                    let map = Arc::clone(&sessions_for_stream);
+                    thread::spawn(move || {
+                        if let Err(e) = handle_stream_client(stream, map) {
+                            eprintln!("[sidecar-server] stream client ended: {e}");
+                        }
+                    });
+                }
+                Err(e) => eprintln!("[sidecar-server] stream accept error: {e}"),
+            }
+        }
+    });
+
+    let control_listener = TcpListener::bind(control_addr)?;
+    eprintln!("[sidecar-server] control listener bound on {control_addr}");
+
+    for incoming in control_listener.incoming() {
+        match incoming {
+            Ok(stream) => {
+                let map = Arc::clone(&sessions);
+                thread::spawn(move || {
+                    if let Err(e) = handle_control_client(stream, map, stream_port) {
+                        eprintln!("[sidecar-server] control client ended: {e}");
+                    }
+                });
+            }
+            Err(e) => eprintln!("[sidecar-server] control accept error: {e}"),
+        }
+    }
+
+    Ok(())
+}
+
+fn handle_control_client(
+    stream: TcpStream,
+    sessions: SessionMap,
+    stream_port: u16,
+) -> io::Result<()> {
+    let _ = stream.set_nodelay(true);
+    let mut writer = stream.try_clone()?;
+    let reader = BufReader::new(stream);
+
+    for line in reader.lines() {
+        let line = line?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        let resp = match serde_json::from_str::<ServerControlRequest>(trimmed) {
+            Ok(ServerControlRequest::StartStream {
+                transfer_id,
+                hwnd,
+                x,
+                y,
+                w,
+                h,
+                dpi,
+            }) => {
+                eprintln!(
+                    "[sidecar-server] start_stream id={transfer_id} hwnd=0x{hwnd:x} rect=({x},{y} {w}x{h}) dpi={dpi}"
+                );
+                let mut map = sessions.lock().unwrap();
+                if let Some(old) = map.remove(&transfer_id) {
+                    old.stop.store(true, Ordering::Relaxed);
+                }
+                map.insert(
+                    transfer_id,
+                    StreamSession {
+                        transfer_id,
+                        hwnd,
+                        x,
+                        y,
+                        w,
+                        h,
+                        stop: Arc::new(AtomicBool::new(false)),
+                    },
+                );
+                ServerControlResponse {
+                    ok: true,
+                    transfer_id,
+                    stream_port: Some(stream_port),
+                    error: None,
+                }
+            }
+            Ok(ServerControlRequest::StopStream { transfer_id }) => {
+                eprintln!("[sidecar-server] stop_stream id={transfer_id}");
+                let mut map = sessions.lock().unwrap();
+                if let Some(old) = map.remove(&transfer_id) {
+                    old.stop.store(true, Ordering::Relaxed);
+                }
+                ServerControlResponse {
+                    ok: true,
+                    transfer_id,
+                    stream_port: None,
+                    error: None,
+                }
+            }
+            Err(e) => ServerControlResponse {
+                ok: false,
+                transfer_id: 0,
+                stream_port: None,
+                error: Some(format!("invalid control json: {e}")),
+            },
+        };
+
+        let mut out = serde_json::to_string(&resp).unwrap_or_else(|_| "{\"ok\":false}".to_string());
+        out.push('\n');
+        writer.write_all(out.as_bytes())?;
+        writer.flush()?;
+    }
+
+    Ok(())
+}
+
+fn handle_stream_client(mut stream: TcpStream, sessions: SessionMap) -> io::Result<()> {
+    let _ = stream.set_nodelay(true);
+    let mut id_buf = [0u8; 4];
+    stream.read_exact(&mut id_buf)?;
+    let transfer_id = u32::from_le_bytes(id_buf);
+
+    let session = {
+        let map = sessions.lock().unwrap();
+        map.get(&transfer_id).cloned()
+    };
+
+    let Some(session) = session else {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("no active stream session for transferId={transfer_id}"),
+        ));
+    };
+
+    eprintln!(
+        "[sidecar-server] streaming id={} hwnd=0x{:x} to {:?}",
+        session.transfer_id,
+        session.hwnd,
+        stream.peer_addr()
+    );
+
+    let mut capturer = WindowCapturer::new(session.hwnd, session.x, session.y, session.w, session.h)
+        .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+
+    let mut curr_frame: Vec<u8> = Vec::new();
+    let mut prev_frame: Vec<u8> = Vec::new();
+    let mut prev_w: u16 = 0;
+    let mut prev_h: u16 = 0;
+    let mut tile_buf: Vec<u8> = Vec::with_capacity(TILE_SIZE * TILE_SIZE * 4);
+    let frame_interval = Duration::from_millis(16); // ~60fps cap
+
+    while !session.stop.load(Ordering::Relaxed) {
+        let t0 = Instant::now();
+        let (w, h) = match capturer.capture_bgra(&mut curr_frame) {
+            Ok(dims) => dims,
+            Err(e) => {
+                eprintln!("[sidecar-server] capture error id={transfer_id}: {e}");
+                thread::sleep(Duration::from_millis(50));
+                continue;
+            }
+        };
+
+        let is_keyframe = w != prev_w || h != prev_h || prev_frame.len() != curr_frame.len();
+        let mut dirty_tiles = Vec::new();
+
+        let stride = (w as usize) * 4;
+        let mut ty = 0usize;
+        while ty < h as usize {
+            let th = TILE_SIZE.min((h as usize) - ty);
+            let mut tx = 0usize;
+            while tx < w as usize {
+                let tw = TILE_SIZE.min((w as usize) - tx);
+                let mut changed = is_keyframe;
+
+                if !changed {
+                    for row in 0..th {
+                        let off = (ty + row) * stride + tx * 4;
+                        let end = off + tw * 4;
+                        if curr_frame[off..end] != prev_frame[off..end] {
+                            changed = true;
+                            break;
+                        }
+                    }
+                }
+
+                if changed {
+                    tile_buf.clear();
+                    for row in 0..th {
+                        let off = (ty + row) * stride + tx * 4;
+                        let end = off + tw * 4;
+                        tile_buf.extend_from_slice(&curr_frame[off..end]);
+                    }
+                    let compressed = lz4_flex::compress(&tile_buf);
+                    dirty_tiles.push(DirtyTile {
+                        tx: tx as u16,
+                        ty: ty as u16,
+                        tw: tw as u16,
+                        th: th as u16,
+                        compressed_bgra: compressed,
+                    });
+                }
+
+                tx += TILE_SIZE;
+            }
+            ty += TILE_SIZE;
+        }
+
+        if !dirty_tiles.is_empty() {
+            let flags = if is_keyframe { 1u16 } else { 0u16 };
+            write_frame(&mut stream, w, h, flags, &dirty_tiles)?;
+            prev_frame.clear();
+            prev_frame.extend_from_slice(&curr_frame);
+            prev_w = w;
+            prev_h = h;
+        }
+
+        let elapsed = t0.elapsed();
+        if elapsed < frame_interval {
+            thread::sleep(frame_interval - elapsed);
+        }
+    }
+
+    Ok(())
+}

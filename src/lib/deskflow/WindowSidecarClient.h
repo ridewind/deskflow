@@ -1,0 +1,50 @@
+/*
+ * Deskflow -- mouse and keyboard sharing utility
+ * SPDX-FileCopyrightText: (C) 2026 Deskflow Developers
+ * SPDX-License-Identifier: GPL-2.0-only WITH LicenseRef-OpenSSL-Exception
+ */
+
+#pragma once
+
+#include <atomic>
+#include <cstdint>
+#include <functional>
+#include <mutex>
+#include <string>
+#include <thread>
+
+namespace deskflow {
+
+//! Lightweight loopback (127.0.0.1) JSON-Lines TCP client for Deskflow <-> Rust Sidecar IPC
+class WindowSidecarClient
+{
+public:
+  using LineCallback = std::function<void(const std::string &)>;
+
+  WindowSidecarClient() = default;
+  ~WindowSidecarClient();
+
+  WindowSidecarClient(const WindowSidecarClient &) = delete;
+  WindowSidecarClient &operator=(const WindowSidecarClient &) = delete;
+
+  //! One-shot request/response on 127.0.0.1:\p port (used by Windows Server -> Sidecar server)
+  static bool sendCommandAndReadReply(
+      uint16_t port, const std::string &jsonLine, std::string &replyLine, int timeoutMs = 250
+  );
+
+  //! Ensure persistent bidirectional connection to 127.0.0.1:\p port and send \p jsonLine
+  bool sendPersistentLine(uint16_t port, const std::string &jsonLine, LineCallback onLine);
+
+  //! Close any active persistent connection and join reader thread
+  void disconnect();
+
+private:
+  void readerLoop(intptr_t sockFd, LineCallback onLine);
+
+  std::mutex m_mutex;
+  intptr_t m_sock = -1;
+  std::atomic<bool> m_stop{false};
+  std::thread m_readerThread;
+};
+
+} // namespace deskflow

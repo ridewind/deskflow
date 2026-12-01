@@ -44,6 +44,7 @@ enum class EventTypes : uint32_t
   /** Internal client event used to defer disconnect cleanup until the current callback has returned.
    */
   ClientDisconnectRequested,
+  ClientWindowInputReady,
 
   /// A stream sends this event when \c read() will return with data.
   StreamInputReady,
