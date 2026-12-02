@@ -226,17 +226,18 @@ jobs:
           cat << WIN_EOF > "${APP_DIR}/org.deskflow.remote-window.desktop"
           [Desktop Entry]
           Type=Application
-          Name=Windows 远程应用 (Deskflow)
-          Exec=${DIR}/bin/deskflow-window-sidecar --mode release
+          Name=Windows 远程窗口
+          Exec="${DIR}/bin/deskflow-window-sidecar" --mode release
           Icon=${ICON_PATH}
           StartupWMClass=org.deskflow.remote-window
           NoDisplay=true
           Actions=release-all;
 
           [Desktop Action release-all]
-          Name=释放 / 归还窗口到 Windows 主屏
-          Exec=${DIR}/bin/deskflow-window-sidecar --mode release
+          Name=移回 Windows
+          Exec="${DIR}/bin/deskflow-window-sidecar" --mode release
           WIN_EOF
+          update-desktop-database "${APP_DIR}" 2>/dev/null || true
 
           export LD_LIBRARY_PATH="${DIR}/lib:${LD_LIBRARY_PATH:-}"
           export QT_PLUGIN_PATH="${DIR}/qt-plugins"
@@ -267,36 +268,3 @@ jobs:
           name: package-${{ env.PACKAGE_PREFIX }}-ubuntu-24.04-portable
           path: ${{ github.workspace }}/deskflow-*-ubuntu-24.04-x86_64-portable.tar.gz
 
-  sidecar-windows-x64:
-    name: sidecar-windows-x64
-    runs-on: windows-2022
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v4
-      - name: Build Rust Sidecar (Windows)
-        working-directory: sidecar
-        run: cargo build --release
-      - name: Upload Windows Sidecar
-        uses: actions/upload-artifact@v7
-        with:
-          name: sidecar-windows-x64
-          path: sidecar/target/release/deskflow-window-sidecar.exe
-
-  sidecar-linux-x64:
-    name: sidecar-ubuntu-24.04-x64
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install Linux Windowing Deps
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq libx11-dev libxcursor-dev libxrandr-dev libxi-dev libxkbcommon-dev libwayland-dev pkg-config
-      - name: Build Rust Sidecar (Linux)
-        working-directory: sidecar
-        run: cargo build --release
-      - name: Upload Linux Sidecar
-        uses: actions/upload-artifact@v7
-        with:
-          name: sidecar-linux-x64
-          path: sidecar/target/release/deskflow-window-sidecar

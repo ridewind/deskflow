@@ -75,6 +75,8 @@ struct ProxyWindowState {
     last_move_sent: Instant,
     last_resize_sent: Instant,
     last_requested_size: (u32, u32),
+    normal_size: (u32, u32),
+    last_drag_start: Option<Instant>,
     last_titlebar_click: Option<Instant>,
     modifiers: ModifiersState,
     has_moved_away_from_left: bool,
@@ -297,6 +299,8 @@ impl ApplicationHandler<UserEvent> for ClientApp {
                         last_move_sent: Instant::now(),
                         last_resize_sent: Instant::now(),
                         last_requested_size: (width, height),
+                        normal_size: (width, height),
+                        last_drag_start: None,
                         last_titlebar_click: None,
                         modifiers: ModifiersState::empty(),
                         has_moved_away_from_left: false,
@@ -313,8 +317,9 @@ impl ApplicationHandler<UserEvent> for ClientApp {
                 });
 
                 self.redraw_window(win_id);
+                let sf = self.windows_by_id.get(&win_id).map(|s| s.window.scale_factor()).unwrap_or(1.0);
                 eprintln!(
-                    "[sidecar-client] opened 1:1 resizable+IME proxy window id={transfer_id} {width}x{height} -> {host}:{port}"
+                    "[sidecar-client] opened 1:1 resizable+IME proxy window id={transfer_id} {width}x{height} scale_factor={sf:.2} -> {host}:{port}"
                 );
             }
             UserEvent::CloseWindow { transfer_id } => {
@@ -392,6 +397,7 @@ impl ApplicationHandler<UserEvent> for ClientApp {
             }
             WindowEvent::Resized(new_size) => {
                 let mut resize_ev = None;
+                let mut restore_tid = None;
                 if let Some(state) = self.windows_by_id.get_mut(&window_id) {
                     let nw = new_size.width.max(200);
                     let nh = new_size.height.max(150);
@@ -399,19 +405,48 @@ impl ApplicationHandler<UserEvent> for ClientApp {
                     let delta_w = (nw as i32 - prev_w as i32).abs();
                     let delta_h = (nh as i32 - prev_h as i32).abs();
 
-                    // Debounce + ignore tiny 1-2px compositor jitter to prevent resize storms.
-                    if (delta_w >= 4 || delta_h >= 4)
-                        && state.last_resize_sent.elapsed() >= Duration::from_millis(120)
-                    {
-                        state.last_requested_size = (nw, nh);
-                        state.last_resize_sent = Instant::now();
-                        resize_ev = Some(ClientInputEvent::Resize {
-                            transfer_id: state.transfer_id,
-                            w: nw,
-                            h: nh,
-                        });
+                    // Detect GNOME left-edge half-screen snap right after user dragged titlebar (Wayland):
+                    // instead of snapping Windows to half-screen, treat it as intent to return to Windows!
+                    let just_dragged = state
+                        .last_drag_start
+                        .map(|t| t.elapsed() <= Duration::from_secs(3))
+                        .unwrap_or(false);
+                    if just_dragged && !state.window.is_maximized() {
+                        if let Some(mon) = state.window.current_monitor() {
+                            let ms = mon.size();
+                            let half_w = (ms.width / 2) as i32;
+                            let is_half_width = ((nw as i32) - half_w).abs() <= 40;
+                            let is_near_full_h = nh >= ms.height.saturating_sub(140);
+                            if is_half_width && is_near_full_h {
+                                state.last_drag_start = None;
+                                restore_tid = Some(state.transfer_id);
+                            }
+                        }
                     }
-                    state.window.request_redraw();
+
+                    if restore_tid.is_none() {
+                        let is_max = state.window.is_maximized();
+                        let big_jump = delta_w >= 80 || delta_h >= 80;
+                        if (delta_w >= 4 || delta_h >= 4)
+                            && (big_jump || state.last_resize_sent.elapsed() >= Duration::from_millis(80))
+                        {
+                            if !is_max {
+                                state.normal_size = (nw, nh);
+                            }
+                            state.last_requested_size = (nw, nh);
+                            state.last_resize_sent = Instant::now();
+                            resize_ev = Some(ClientInputEvent::Resize {
+                                transfer_id: state.transfer_id,
+                                w: nw,
+                                h: nh,
+                            });
+                        }
+                        state.window.request_redraw();
+                    }
+                }
+                if let Some(tid) = restore_tid {
+                    self.request_restore(tid);
+                    return;
                 }
                 if let Some(ev) = resize_ev {
                     self.emit_input(ev);
@@ -505,30 +540,53 @@ impl ApplicationHandler<UserEvent> for ClientApp {
                                 state.suppress_next_left_up = true;
                                 let _ = state.window.drag_resize_window(dir);
                             } else {
-                                // 2. Titlebar drag (or Alt+drag) handled locally on Ubuntu
-                                let in_titlebar_drag_zone = wy >= 0
+                                // 2. Maximize/Restore button (middle button in top-right 3-button cluster)
+                                //    handled instantaneously by Ubuntu WM so maximize & unmaximize always toggle cleanly.
+                                let in_maximize_btn = wy >= 0
                                     && wy < TITLEBAR_DRAG_HEIGHT
-                                    && wx < (ww - TITLEBAR_RIGHT_CONTROLS_WIDTH).max(80);
-                                let alt_held = state.modifiers.alt_key();
-
-                                if in_titlebar_drag_zone || alt_held {
+                                    && wx >= (ww - 96).max(0)
+                                    && wx < (ww - 46).max(0);
+                                if in_maximize_btn {
                                     handled_locally = true;
                                     state.suppress_next_left_up = true;
-
-                                    let now = Instant::now();
-                                    if in_titlebar_drag_zone
-                                        && state
-                                            .last_titlebar_click
-                                            .map(|t| {
-                                                now.duration_since(t) <= Duration::from_millis(350)
-                                            })
-                                            .unwrap_or(false)
-                                    {
-                                        state.last_titlebar_click = None;
-                                        restore_tid = Some(state.transfer_id);
+                                    let now_max = !state.window.is_maximized();
+                                    if now_max {
+                                        state.normal_size = (ww.max(200) as u32, wh.max(150) as u32);
+                                        state.remote_maximized = true;
+                                        state.window.set_maximized(true);
                                     } else {
-                                        state.last_titlebar_click = Some(now);
-                                        let _ = state.window.drag_window();
+                                        state.remote_maximized = false;
+                                        state.window.set_maximized(false);
+                                        let (nw, nh) = state.normal_size;
+                                        let _ = state.window.request_inner_size(PhysicalSize::new(nw, nh));
+                                    }
+                                } else {
+                                    // 3. Titlebar drag (or Alt+drag) handled locally on Ubuntu
+                                    let in_titlebar_drag_zone = wy >= 0
+                                        && wy < TITLEBAR_DRAG_HEIGHT
+                                        && wx < (ww - TITLEBAR_RIGHT_CONTROLS_WIDTH).max(80);
+                                    let alt_held = state.modifiers.alt_key();
+
+                                    if in_titlebar_drag_zone || alt_held {
+                                        handled_locally = true;
+                                        state.suppress_next_left_up = true;
+
+                                        let now = Instant::now();
+                                        if in_titlebar_drag_zone
+                                            && state
+                                                .last_titlebar_click
+                                                .map(|t| {
+                                                    now.duration_since(t) <= Duration::from_millis(350)
+                                                })
+                                                .unwrap_or(false)
+                                        {
+                                            state.last_titlebar_click = None;
+                                            restore_tid = Some(state.transfer_id);
+                                        } else {
+                                            state.last_titlebar_click = Some(now);
+                                            state.last_drag_start = Some(now);
+                                            let _ = state.window.drag_window();
+                                        }
                                     }
                                 }
                             }
@@ -765,31 +823,22 @@ pub fn run_client(control_addr: &str) -> io::Result<()> {
                 continue;
             };
             let _ = stream.set_nodelay(true);
-            if let Ok(cloned) = stream.try_clone() {
-                *ipc_writer_bg.lock().unwrap() = Some(cloned);
-            }
+            let writer_slot = Arc::clone(&ipc_writer_bg);
+            let proxy_bg = proxy.clone();
 
-            let reader = BufReader::new(stream);
-            for line in reader.lines() {
-                let Ok(line) = line else {
-                    break;
-                };
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                match serde_json::from_str::<ClientControlRequest>(trimmed) {
-                    Ok(ClientControlRequest::OpenWindow {
-                        transfer_id,
-                        host,
-                        port,
-                        title,
-                        w,
-                        h,
-                        entry_x,
-                        entry_y,
-                    }) => {
-                        let _ = proxy.send_event(UserEvent::OpenWindow {
+            thread::spawn(move || {
+                let writer_clone = stream.try_clone().ok();
+                let reader = BufReader::new(stream);
+                for line in reader.lines() {
+                    let Ok(line) = line else {
+                        break;
+                    };
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    match serde_json::from_str::<ClientControlRequest>(trimmed) {
+                        Ok(ClientControlRequest::OpenWindow {
                             transfer_id,
                             host,
                             port,
@@ -798,19 +847,36 @@ pub fn run_client(control_addr: &str) -> io::Result<()> {
                             h,
                             entry_x,
                             entry_y,
-                        });
-                    }
-                    Ok(ClientControlRequest::CloseWindow { transfer_id }) => {
-                        let _ = proxy.send_event(UserEvent::CloseWindow { transfer_id });
-                    }
-                    Ok(ClientControlRequest::RestoreAll) => {
-                        let _ = proxy.send_event(UserEvent::RestoreAll);
-                    }
-                    Err(e) => {
-                        eprintln!("[sidecar-client] invalid control json: {e}");
+                        }) => {
+                            if let Some(ref w) = writer_clone {
+                                if let Ok(w2) = w.try_clone() {
+                                    *writer_slot.lock().unwrap() = Some(w2);
+                                }
+                            }
+                            let _ = proxy_bg.send_event(UserEvent::OpenWindow {
+                                transfer_id,
+                                host,
+                                port,
+                                title,
+                                w,
+                                h,
+                                entry_x,
+                                entry_y,
+                            });
+                        }
+                        Ok(ClientControlRequest::CloseWindow { transfer_id }) => {
+                            let _ = proxy_bg.send_event(UserEvent::CloseWindow { transfer_id });
+                        }
+                        Ok(ClientControlRequest::RestoreAll) => {
+                            eprintln!("[sidecar-client] received restore_all command");
+                            let _ = proxy_bg.send_event(UserEvent::RestoreAll);
+                        }
+                        Err(e) => {
+                            eprintln!("[sidecar-client] invalid control json: {e}");
+                        }
                     }
                 }
-            }
+            });
         }
     });
 

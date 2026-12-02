@@ -720,6 +720,23 @@ bool MSWindowsComputer::cancelLocalWindowDrag(uint64_t hwnd)
   return canceled;
 }
 
+namespace {
+bool getVisibleWindowRectEarly(HWND hwnd, RECT &outRect)
+{
+  using DwmGetWindowAttributeFn = HRESULT(WINAPI *)(HWND, DWORD, PVOID, DWORD);
+  static const DwmGetWindowAttributeFn dwmGetAttr = []() -> DwmGetWindowAttributeFn {
+    HMODULE mod = LoadLibraryW(L"dwmapi.dll");
+    return mod ? reinterpret_cast<DwmGetWindowAttributeFn>(GetProcAddress(mod, "DwmGetWindowAttribute")) : nullptr;
+  }();
+  constexpr DWORD kDwmwaExtendedFrameBounds = 9;
+  if (dwmGetAttr != nullptr &&
+      SUCCEEDED(dwmGetAttr(hwnd, kDwmwaExtendedFrameBounds, &outRect, sizeof(RECT)))) {
+    return true;
+  }
+  return GetWindowRect(hwnd, &outRect) != FALSE;
+}
+} // namespace
+
 bool MSWindowsComputer::moveWindowToVirtualMonitor(
     uint64_t hwndValue, int32_t &outX, int32_t &outY, int32_t &outW, int32_t &outH
 )
@@ -817,10 +834,11 @@ bool MSWindowsComputer::moveWindowToVirtualMonitor(
     targetY = (std::min)(vTop + 16 + offset, (std::max)(vTop + 16, static_cast<int32_t>(m_virtualMonitorRect.bottom) - winH - 8));
   }
 
-  SetWindowPos(target, HWND_TOP, targetX, targetY, winW, winH, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+  SetWindowPos(target, HWND_TOP, targetX, targetY, winW, winH, SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_FRAMECHANGED);
 
+  // Return exact DWM visible frame bounds so Ubuntu opens the proxy window with zero black borders from frame 0.
   RECT finalRect{};
-  if (GetWindowRect(target, &finalRect)) {
+  if (getVisibleWindowRectEarly(target, finalRect)) {
     outX = static_cast<int32_t>(finalRect.left);
     outY = static_cast<int32_t>(finalRect.top);
     outW = static_cast<int32_t>(finalRect.right - finalRect.left);
@@ -1064,9 +1082,12 @@ bool MSWindowsComputer::injectWindowInput(
   if (eventType == "mouse_move") {
     const int32_t relX = obj.value("x").toInt();
     const int32_t relY = obj.value("y").toInt();
+    m_proxyCursorX = baseX + relX;
+    m_proxyCursorY = baseY + relY;
+    m_lastProxyInputMs = GetTickCount64();
     INPUT input{};
     input.type = INPUT_MOUSE;
-    toAbsVirtualDesktop(baseX + relX, baseY + relY, input.mi.dx, input.mi.dy);
+    toAbsVirtualDesktop(m_proxyCursorX, m_proxyCursorY, input.mi.dx, input.mi.dy);
     input.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
     input.mi.dwExtraInfo = MSWindowsHook::kInjectedExtraInfoMagic;
     SendInput(1, &input, sizeof(INPUT));
@@ -1078,6 +1099,9 @@ bool MSWindowsComputer::injectWindowInput(
     const int32_t relY = obj.value("y").toInt();
     const int button = obj.value("button").toInt();
     const bool down = obj.value("down").toBool();
+    m_proxyCursorX = baseX + relX;
+    m_proxyCursorY = baseY + relY;
+    m_lastProxyInputMs = GetTickCount64();
 
     if (down && target != nullptr && IsWindow(target)) {
       SetForegroundWindow(target);
@@ -1085,7 +1109,7 @@ bool MSWindowsComputer::injectWindowInput(
 
     INPUT inputs[2]{};
     inputs[0].type = INPUT_MOUSE;
-    toAbsVirtualDesktop(baseX + relX, baseY + relY, inputs[0].mi.dx, inputs[0].mi.dy);
+    toAbsVirtualDesktop(m_proxyCursorX, m_proxyCursorY, inputs[0].mi.dx, inputs[0].mi.dy);
     inputs[0].mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
     inputs[0].mi.dwExtraInfo = MSWindowsHook::kInjectedExtraInfoMagic;
 
@@ -1818,8 +1842,15 @@ bool MSWindowsComputer::onMouseMove(int32_t mx, int32_t my)
     // center on the server computer. if we don't do this, then the mouse
     // will always try to return to the original entry point on the
     // secondary computer.
-    LOG_VERBOSE("centering cursor on motion: %+d,%+d", m_xCenter, m_yCenter);
-    warpCursorNoFlush(m_xCenter, m_yCenter);
+    // If the user is actively interacting with a transferred window on the virtual monitor,
+    // keep the Windows cursor anchored on that window instead of teleporting back to physical screen center
+    // (which caused hover buttons like Close/Minimize to flicker on/off and drop clicks).
+    if (m_lastProxyInputMs != 0 && (GetTickCount64() - m_lastProxyInputMs) < 350) {
+      warpCursorNoFlush(m_proxyCursorX, m_proxyCursorY);
+    } else {
+      LOG_VERBOSE("centering cursor on motion: %+d,%+d", m_xCenter, m_yCenter);
+      warpCursorNoFlush(m_xCenter, m_yCenter);
+    }
 
     // examine the motion.  if it's about the distance
     // from the center of the computer to an edge then

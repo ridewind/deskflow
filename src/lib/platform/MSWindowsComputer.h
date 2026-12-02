@@ -351,4 +351,7 @@ private:
   RECT m_virtualMonitorRect = {0, 0, 0, 0};
   bool m_hasVirtualMonitor = false;
   std::map<uint64_t, RECT> m_transferredOrigRects;
+  int32_t m_proxyCursorX = 0;
+  int32_t m_proxyCursorY = 0;
+  uint64_t m_lastProxyInputMs = 0;
 };
