@@ -8,6 +8,8 @@ pub const DEFAULT_CLIENT_CONTROL_ADDR: &str = "127.0.0.1:24811";
 pub const FRAME_MAGIC: [u8; 4] = *b"DFRM";
 pub const FRAME_FLAG_KEYFRAME: u16 = 0x0001;
 pub const FRAME_FLAG_CLOSED: u16 = 0x0002;
+pub const FRAME_FLAG_MINIMIZED: u16 = 0x0004;
+pub const FRAME_FLAG_MAXIMIZED: u16 = 0x0008;
 pub const TILE_SIZE: usize = 64;
 
 #[derive(Debug, Deserialize)]
@@ -104,6 +106,10 @@ pub enum ClientInputEvent {
         transfer_id: u32,
         w: u32,
         h: u32,
+    },
+    Unminimize {
+        #[serde(rename = "transferId")]
+        transfer_id: u32,
     },
     RestoreWindow {
         #[serde(rename = "transferId")]

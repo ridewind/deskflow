@@ -422,6 +422,7 @@ void Server::handleWindowInput(uint32_t transferId, const std::string &inputJson
   }
 
   if (inputJson.find("\"window_closed\"") != std::string::npos) {
+    m_primaryClient->injectWindowInput(it->second.hwnd, it->second.vx, it->second.vy, inputJson);
     const std::string stopReq =
         std::string("{\"cmd\":\"stop_stream\",\"transferId\":") + std::to_string(transferId) + "}";
     std::thread([stopReq]() {
@@ -429,7 +430,7 @@ void Server::handleWindowInput(uint32_t transferId, const std::string &inputJson
       deskflow::WindowSidecarClient::sendCommandAndReadReply(24810, stopReq, reply, 150);
     }).detach();
     m_transferredWindows.erase(it);
-    LOG_INFO("stopped stream for closed proxy window transferId=%u", transferId);
+    LOG_INFO("closed remote Windows window and stopped stream for transferId=%u", transferId);
     return;
   }
 

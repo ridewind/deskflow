@@ -17,10 +17,13 @@ use windows::Win32::Graphics::Gdi::{
     SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CAPTUREBLT, DIB_RGB_COLORS, HBITMAP,
     HDC, HGDIOBJ, SRCCOPY,
 };
-use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsWindow, IsWindowVisible};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetWindowRect, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
+};
 
 pub enum CaptureStatus {
-    Frame(u16, u16),
+    Frame { width: u16, height: u16, maximized: bool },
+    Minimized,
     NoChange,
 }
 
@@ -132,6 +135,7 @@ impl DxgiDuplicator {
         src_y: i32,
         w: u32,
         h: u32,
+        maximized: bool,
         out: &mut Vec<u8>,
     ) -> Result<CaptureStatus, String> {
         let out_w = (self.output_rect.right - self.output_rect.left).max(1) as u32;
@@ -191,7 +195,11 @@ impl DxgiDuplicator {
             let _ = self.duplication.ReleaseFrame();
             tex_result?;
             self.has_first_frame = true;
-            Ok(CaptureStatus::Frame(copy_w as u16, copy_h as u16))
+            Ok(CaptureStatus::Frame {
+                width: copy_w as u16,
+                height: copy_h as u16,
+                maximized,
+            })
         }
     }
 }
@@ -314,12 +322,17 @@ impl WindowCapturer {
         let mut src_y = self.fallback_y;
         let mut w = self.width;
         let mut h = self.height;
+        let mut maximized = false;
 
         unsafe {
             if !self.hwnd.is_invalid() {
                 if !IsWindow(self.hwnd).as_bool() || !IsWindowVisible(self.hwnd).as_bool() {
                     return Err(CaptureError::WindowClosed);
                 }
+                if IsIconic(self.hwnd).as_bool() {
+                    return Ok(CaptureStatus::Minimized);
+                }
+                maximized = IsZoomed(self.hwnd).as_bool();
                 let mut rect = RECT::default();
                 if GetWindowRect(self.hwnd, &mut rect).is_ok() {
                     let rw = (rect.right - rect.left).max(1) as u32;
@@ -336,7 +349,7 @@ impl WindowCapturer {
 
         if !self.dxgi_disabled {
             if let Some(dxgi) = self.dxgi.as_mut() {
-                match dxgi.capture_region(src_x, src_y, w, h, out) {
+                match dxgi.capture_region(src_x, src_y, w, h, maximized, out) {
                     Ok(status) => {
                         self.width = w;
                         self.height = h;
@@ -379,7 +392,11 @@ impl WindowCapturer {
             ptr::copy_nonoverlapping(self.dib_bits, out.as_mut_ptr(), byte_len);
         }
 
-        Ok(CaptureStatus::Frame(w as u16, h as u16))
+        Ok(CaptureStatus::Frame {
+            width: w as u16,
+            height: h as u16,
+            maximized,
+        })
     }
 }
 

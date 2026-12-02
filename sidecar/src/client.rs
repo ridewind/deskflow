@@ -1,4 +1,7 @@
-use crate::protocol::{read_frame, ClientControlRequest, ClientInputEvent, FRAME_FLAG_CLOSED};
+use crate::protocol::{
+    read_frame, ClientControlRequest, ClientInputEvent, FRAME_FLAG_CLOSED, FRAME_FLAG_MAXIMIZED,
+    FRAME_FLAG_MINIMIZED,
+};
 use softbuffer::{Context, Surface};
 use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Write};
@@ -14,12 +17,14 @@ use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
-use winit::window::{Window, WindowAttributes, WindowId};
+use winit::window::{CursorIcon, ResizeDirection, Window, WindowAttributes, WindowId};
 
-// Top titlebar region intercepted locally for Ubuntu-side window dragging (avoiding Windows window flying off).
+// Top titlebar region intercepted locally for Ubuntu-side window dragging.
 const TITLEBAR_DRAG_HEIGHT: i32 = 34;
 // Keep top-right window control buttons (minimize/maximize/close) passed through to Windows.
 const TITLEBAR_RIGHT_CONTROLS_WIDTH: i32 = 150;
+// Border width (in physical pixels) for local borderless edge/corner resizing.
+const RESIZE_BORDER: i32 = 8;
 
 #[derive(Debug)]
 enum UserEvent {
@@ -35,6 +40,13 @@ enum UserEvent {
     },
     CloseWindow {
         transfer_id: u32,
+    },
+    MinimizeWindow {
+        transfer_id: u32,
+    },
+    MaximizeStateChanged {
+        transfer_id: u32,
+        maximized: bool,
     },
     FrameReady {
         transfer_id: u32,
@@ -53,8 +65,10 @@ struct ProxyWindowState {
     surface: Surface<Rc<Window>, Rc<Window>>,
     framebuffer: Arc<Mutex<SharedFramebuffer>>,
     stop: Arc<AtomicBool>,
-    cursor_x: i32,
-    cursor_y: i32,
+    win_cursor_x: i32,
+    win_cursor_y: i32,
+    fb_cursor_x: i32,
+    fb_cursor_y: i32,
     last_move_sent: Instant,
     last_resize_sent: Instant,
     last_requested_size: (u32, u32),
@@ -62,6 +76,8 @@ struct ProxyWindowState {
     modifiers: ModifiersState,
     has_moved_away_from_left: bool,
     suppress_next_left_up: bool,
+    remote_minimized: bool,
+    remote_maximized: bool,
 }
 
 struct ClientApp {
@@ -100,28 +116,90 @@ impl ClientApp {
         self.close_transfer(transfer_id);
     }
 
+    /// Always size the softbuffer surface to the ACTUAL window inner_size(), never forcing the Wayland
+    /// compositor back to a stale framebuffer size. This completely eliminates resize oscillation/flicker.
     fn redraw_window(&mut self, win_id: WindowId) {
         let Some(state) = self.windows_by_id.get_mut(&win_id) else {
             return;
         };
-        let fb = state.framebuffer.lock().unwrap();
-        let w = fb.width;
-        let h = fb.height;
-        if w == 0 || h == 0 || fb.pixels_xrgb.len() != (w as usize) * (h as usize) {
+        let win_size = state.window.inner_size();
+        let surf_w = win_size.width;
+        let surf_h = win_size.height;
+        if surf_w == 0 || surf_h == 0 {
             return;
         }
 
-        let (Some(nw), Some(nh)) = (NonZeroU32::new(w), NonZeroU32::new(h)) else {
+        let fb = state.framebuffer.lock().unwrap();
+        let fb_w = fb.width;
+        let fb_h = fb.height;
+        if fb_w == 0 || fb_h == 0 || fb.pixels_xrgb.len() != (fb_w as usize) * (fb_h as usize) {
+            return;
+        }
+
+        let (Some(nw), Some(nh)) = (NonZeroU32::new(surf_w), NonZeroU32::new(surf_h)) else {
             return;
         };
         if state.surface.resize(nw, nh).is_err() {
             return;
         }
         if let Ok(mut buffer) = state.surface.buffer_mut() {
-            let count = buffer.len().min(fb.pixels_xrgb.len());
-            buffer[..count].copy_from_slice(&fb.pixels_xrgb[..count]);
+            if surf_w == fb_w && surf_h == fb_h {
+                // Fast 1:1 physical pixel path (crisp, zero scaling)
+                let count = buffer.len().min(fb.pixels_xrgb.len());
+                buffer[..count].copy_from_slice(&fb.pixels_xrgb[..count]);
+            } else {
+                // Transient state while user is dragging border/corner: blit top-left 1:1 without resizing window
+                buffer.fill(0x001E1E1E);
+                let copy_w = (surf_w.min(fb_w)) as usize;
+                let copy_h = (surf_h.min(fb_h)) as usize;
+                let dst_stride = surf_w as usize;
+                let src_stride = fb_w as usize;
+                for row in 0..copy_h {
+                    let dst_off = row * dst_stride;
+                    let src_off = row * src_stride;
+                    buffer[dst_off..dst_off + copy_w]
+                        .copy_from_slice(&fb.pixels_xrgb[src_off..src_off + copy_w]);
+                }
+            }
             let _ = buffer.present();
         }
+    }
+}
+
+fn hit_test_resize_direction(x: i32, y: i32, w: i32, h: i32) -> Option<ResizeDirection> {
+    if w <= RESIZE_BORDER * 2 || h <= RESIZE_BORDER * 2 {
+        return None;
+    }
+    let left = x < RESIZE_BORDER;
+    let right = x >= w - RESIZE_BORDER;
+    // Keep top-right window close button clickable unless cursor is on the very top 3px edge.
+    let top = y < (if x >= w - TITLEBAR_RIGHT_CONTROLS_WIDTH { 3 } else { RESIZE_BORDER });
+    let bottom = y >= h - RESIZE_BORDER;
+
+    match (left, right, top, bottom) {
+        (true, _, true, _) => Some(ResizeDirection::NorthWest),
+        (_, true, true, _) => Some(ResizeDirection::NorthEast),
+        (true, _, _, true) => Some(ResizeDirection::SouthWest),
+        (_, true, _, true) => Some(ResizeDirection::SouthEast),
+        (true, _, _, _) => Some(ResizeDirection::West),
+        (_, true, _, _) => Some(ResizeDirection::East),
+        (_, _, true, _) => Some(ResizeDirection::North),
+        (_, _, _, true) => Some(ResizeDirection::South),
+        _ => None,
+    }
+}
+
+fn cursor_for_resize_dir(dir: Option<ResizeDirection>) -> CursorIcon {
+    match dir {
+        Some(ResizeDirection::NorthWest) => CursorIcon::NwResize,
+        Some(ResizeDirection::NorthEast) => CursorIcon::NeResize,
+        Some(ResizeDirection::SouthWest) => CursorIcon::SwResize,
+        Some(ResizeDirection::SouthEast) => CursorIcon::SeResize,
+        Some(ResizeDirection::West) => CursorIcon::WResize,
+        Some(ResizeDirection::East) => CursorIcon::EResize,
+        Some(ResizeDirection::North) => CursorIcon::NResize,
+        Some(ResizeDirection::South) => CursorIcon::SResize,
+        None => CursorIcon::Default,
     }
 }
 
@@ -162,7 +240,6 @@ impl ApplicationHandler<UserEvent> for ClientApp {
                     }
                 };
 
-                // Enable IME so Ubuntu IBus/Fcitx5 Chinese input commits directly via WindowEvent::Ime.
                 window.set_ime_allowed(true);
 
                 let context = match Context::new(window.clone()) {
@@ -197,8 +274,10 @@ impl ApplicationHandler<UserEvent> for ClientApp {
                         surface,
                         framebuffer: Arc::clone(&fb),
                         stop: Arc::clone(&stop),
-                        cursor_x: 0,
-                        cursor_y: 0,
+                        win_cursor_x: 0,
+                        win_cursor_y: 0,
+                        fb_cursor_x: 0,
+                        fb_cursor_y: 0,
                         last_move_sent: Instant::now(),
                         last_resize_sent: Instant::now(),
                         last_requested_size: (width, height),
@@ -206,6 +285,8 @@ impl ApplicationHandler<UserEvent> for ClientApp {
                         modifiers: ModifiersState::empty(),
                         has_moved_away_from_left: false,
                         suppress_next_left_up: false,
+                        remote_minimized: false,
+                        remote_maximized: false,
                     },
                 );
 
@@ -222,6 +303,27 @@ impl ApplicationHandler<UserEvent> for ClientApp {
             }
             UserEvent::CloseWindow { transfer_id } => {
                 self.close_transfer(transfer_id);
+            }
+            UserEvent::MinimizeWindow { transfer_id } => {
+                if let Some(&win_id) = self.id_by_transfer.get(&transfer_id) {
+                    if let Some(state) = self.windows_by_id.get_mut(&win_id) {
+                        state.remote_minimized = true;
+                        state.window.set_minimized(true);
+                    }
+                }
+            }
+            UserEvent::MaximizeStateChanged {
+                transfer_id,
+                maximized,
+            } => {
+                if let Some(&win_id) = self.id_by_transfer.get(&transfer_id) {
+                    if let Some(state) = self.windows_by_id.get_mut(&win_id) {
+                        if state.remote_maximized != maximized {
+                            state.remote_maximized = maximized;
+                            state.window.set_maximized(maximized);
+                        }
+                    }
+                }
             }
             UserEvent::FrameReady { transfer_id } => {
                 if let Some(&win_id) = self.id_by_transfer.get(&transfer_id) {
@@ -243,6 +345,18 @@ impl ApplicationHandler<UserEvent> for ClientApp {
             WindowEvent::RedrawRequested => {
                 self.redraw_window(window_id);
             }
+            WindowEvent::Focused(true) => {
+                let mut unmin_tid = None;
+                if let Some(state) = self.windows_by_id.get_mut(&window_id) {
+                    if state.remote_minimized {
+                        state.remote_minimized = false;
+                        unmin_tid = Some(state.transfer_id);
+                    }
+                }
+                if let Some(tid) = unmin_tid {
+                    self.emit_input(ClientInputEvent::Unminimize { transfer_id: tid });
+                }
+            }
             WindowEvent::CloseRequested => {
                 if let Some(state) = self.windows_by_id.get(&window_id) {
                     let tid = state.transfer_id;
@@ -255,8 +369,13 @@ impl ApplicationHandler<UserEvent> for ClientApp {
                 if let Some(state) = self.windows_by_id.get_mut(&window_id) {
                     let nw = new_size.width.max(200);
                     let nh = new_size.height.max(150);
-                    if (nw, nh) != state.last_requested_size
-                        && state.last_resize_sent.elapsed() >= Duration::from_millis(60)
+                    let (prev_w, prev_h) = state.last_requested_size;
+                    let delta_w = (nw as i32 - prev_w as i32).abs();
+                    let delta_h = (nh as i32 - prev_h as i32).abs();
+
+                    // Debounce + ignore tiny 1-2px compositor jitter to prevent resize storms.
+                    if (delta_w >= 4 || delta_h >= 4)
+                        && state.last_resize_sent.elapsed() >= Duration::from_millis(120)
                     {
                         state.last_requested_size = (nw, nh);
                         state.last_resize_sent = Instant::now();
@@ -266,6 +385,7 @@ impl ApplicationHandler<UserEvent> for ClientApp {
                             h: nh,
                         });
                     }
+                    state.window.request_redraw();
                 }
                 if let Some(ev) = resize_ev {
                     self.emit_input(ev);
@@ -303,28 +423,32 @@ impl ApplicationHandler<UserEvent> for ClientApp {
                 let mut to_emit = None;
                 if let Some(state) = self.windows_by_id.get_mut(&window_id) {
                     let win_size = state.window.inner_size();
+                    let wx = position.x.round() as i32;
+                    let wy = position.y.round() as i32;
+                    state.win_cursor_x = wx;
+                    state.win_cursor_y = wy;
+
+                    let resize_dir = hit_test_resize_direction(
+                        wx,
+                        wy,
+                        win_size.width as i32,
+                        win_size.height as i32,
+                    );
+                    state.window.set_cursor(cursor_for_resize_dir(resize_dir));
+
                     let fb = state.framebuffer.lock().unwrap();
-                    let mapped_x = if win_size.width > 0 && fb.width > 0 {
-                        (position.x * (fb.width as f64) / (win_size.width as f64)).round() as i32
-                    } else {
-                        position.x.round() as i32
-                    };
-                    let mapped_y = if win_size.height > 0 && fb.height > 0 {
-                        (position.y * (fb.height as f64) / (win_size.height as f64)).round() as i32
-                    } else {
-                        position.y.round() as i32
-                    };
+                    state.fb_cursor_x = wx.clamp(0, (fb.width as i32).saturating_sub(1));
+                    state.fb_cursor_y = wy.clamp(0, (fb.height as i32).saturating_sub(1));
                     drop(fb);
 
-                    state.cursor_x = mapped_x;
-                    state.cursor_y = mapped_y;
-
-                    if state.last_move_sent.elapsed() >= Duration::from_millis(8) {
+                    if resize_dir.is_none()
+                        && state.last_move_sent.elapsed() >= Duration::from_millis(12)
+                    {
                         state.last_move_sent = Instant::now();
                         to_emit = Some(ClientInputEvent::MouseMove {
                             transfer_id: state.transfer_id,
-                            x: state.cursor_x,
-                            y: state.cursor_y,
+                            x: state.fb_cursor_x,
+                            y: state.fb_cursor_y,
                         });
                     }
                 }
@@ -342,29 +466,45 @@ impl ApplicationHandler<UserEvent> for ClientApp {
                     let mut handled_locally = false;
 
                     if let Some(state) = self.windows_by_id.get_mut(&window_id) {
-                        let fb_w = state.framebuffer.lock().unwrap().width as i32;
-                        let in_titlebar_drag_zone = state.cursor_y >= 0
-                            && state.cursor_y < TITLEBAR_DRAG_HEIGHT
-                            && state.cursor_x < (fb_w - TITLEBAR_RIGHT_CONTROLS_WIDTH).max(80);
-                        let alt_held = state.modifiers.alt_key();
+                        let win_size = state.window.inner_size();
+                        let ww = win_size.width as i32;
+                        let wh = win_size.height as i32;
+                        let wx = state.win_cursor_x;
+                        let wy = state.win_cursor_y;
 
-                        if btn_state == ElementState::Pressed && (in_titlebar_drag_zone || alt_held)
-                        {
-                            handled_locally = true;
-                            state.suppress_next_left_up = true;
-
-                            let now = Instant::now();
-                            if in_titlebar_drag_zone
-                                && state
-                                    .last_titlebar_click
-                                    .map(|t| now.duration_since(t) <= Duration::from_millis(350))
-                                    .unwrap_or(false)
-                            {
-                                state.last_titlebar_click = None;
-                                restore_tid = Some(state.transfer_id);
+                        if btn_state == ElementState::Pressed {
+                            // 1. Border/corner resize handled natively by Ubuntu compositor (no Windows fight!)
+                            if let Some(dir) = hit_test_resize_direction(wx, wy, ww, wh) {
+                                handled_locally = true;
+                                state.suppress_next_left_up = true;
+                                let _ = state.window.drag_resize_window(dir);
                             } else {
-                                state.last_titlebar_click = Some(now);
-                                let _ = state.window.drag_window();
+                                // 2. Titlebar drag (or Alt+drag) handled locally on Ubuntu
+                                let in_titlebar_drag_zone = wy >= 0
+                                    && wy < TITLEBAR_DRAG_HEIGHT
+                                    && wx < (ww - TITLEBAR_RIGHT_CONTROLS_WIDTH).max(80);
+                                let alt_held = state.modifiers.alt_key();
+
+                                if in_titlebar_drag_zone || alt_held {
+                                    handled_locally = true;
+                                    state.suppress_next_left_up = true;
+
+                                    let now = Instant::now();
+                                    if in_titlebar_drag_zone
+                                        && state
+                                            .last_titlebar_click
+                                            .map(|t| {
+                                                now.duration_since(t) <= Duration::from_millis(350)
+                                            })
+                                            .unwrap_or(false)
+                                    {
+                                        state.last_titlebar_click = None;
+                                        restore_tid = Some(state.transfer_id);
+                                    } else {
+                                        state.last_titlebar_click = Some(now);
+                                        let _ = state.window.drag_window();
+                                    }
+                                }
                             }
                         } else if btn_state == ElementState::Released && state.suppress_next_left_up
                         {
@@ -396,8 +536,8 @@ impl ApplicationHandler<UserEvent> for ClientApp {
                             transfer_id: state.transfer_id,
                             button: btn_id,
                             down: btn_state == ElementState::Pressed,
-                            x: state.cursor_x,
-                            y: state.cursor_y,
+                            x: state.fb_cursor_x,
+                            y: state.fb_cursor_y,
                         });
                     }
                 }
@@ -412,14 +552,13 @@ impl ApplicationHandler<UserEvent> for ClientApp {
                         transfer_id: state.transfer_id,
                         dx,
                         dy,
-                        x: state.cursor_x,
-                        y: state.cursor_y,
+                        x: state.fb_cursor_x,
+                        y: state.fb_cursor_y,
                     });
                 }
             }
             WindowEvent::KeyboardInput { event: key_ev, .. } => {
                 if let PhysicalKey::Code(code) = key_ev.physical_key {
-                    // Shortcut Ctrl+Shift+Left restores the proxy window back to Windows on both Wayland & X11.
                     if key_ev.state == ElementState::Pressed && code == KeyCode::ArrowLeft {
                         let restore_tid = self.windows_by_id.get(&window_id).and_then(|s| {
                             if s.modifiers.control_key() && s.modifiers.shift_key() {
@@ -434,8 +573,6 @@ impl ApplicationHandler<UserEvent> for ClientApp {
                         }
                     }
 
-                    // If the key event produced non-ASCII Unicode text (e.g. CJK via non-IME path),
-                    // send it as Unicode text on press instead of a raw VK code.
                     if key_ev.state == ElementState::Pressed {
                         if let Some(txt) = key_ev.text.as_ref() {
                             let s = txt.as_str();
@@ -500,6 +637,8 @@ fn stream_receiver_loop(
         return;
     }
 
+    let mut last_maximized = false;
+
     while !stop.load(Ordering::Relaxed) {
         let frame = match read_frame(&mut stream) {
             Ok(f) => f,
@@ -518,7 +657,22 @@ fn stream_receiver_loop(
             break;
         }
 
-        {
+        if (frame.flags & FRAME_FLAG_MINIMIZED) != 0 {
+            eprintln!("[sidecar-client] received remote window minimized flag id={transfer_id}");
+            let _ = proxy.send_event(UserEvent::MinimizeWindow { transfer_id });
+            continue;
+        }
+
+        let is_maximized = (frame.flags & FRAME_FLAG_MAXIMIZED) != 0;
+        if is_maximized != last_maximized {
+            last_maximized = is_maximized;
+            let _ = proxy.send_event(UserEvent::MaximizeStateChanged {
+                transfer_id,
+                maximized: is_maximized,
+            });
+        }
+
+        if frame.width > 0 && frame.height > 0 {
             let mut guard = fb.lock().unwrap();
             let fw = frame.width as u32;
             let fh = frame.height as u32;

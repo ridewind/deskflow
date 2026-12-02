@@ -867,14 +867,31 @@ bool MSWindowsComputer::restoreWindowFromVirtualMonitor(uint64_t hwndValue)
     origRect.bottom = origRect.top + h;
   }
 
-  const int32_t w = (std::max)(static_cast<int32_t>(origRect.right - origRect.left), 200);
-  const int32_t h = (std::max)(static_cast<int32_t>(origRect.bottom - origRect.top), 150);
-  // Clamp restored position cleanly inside physical monitor bounds.
-  const int32_t rx = (std::max)(m_x + 20, (std::min)(static_cast<int32_t>(origRect.left), m_x + m_w - 200));
-  const int32_t ry = (std::max)(m_y + 20, (std::min)(static_cast<int32_t>(origRect.top), m_y + m_h - 150));
+  const int32_t safeMaxW = (std::max)(m_w - 120, 320);
+  const int32_t safeMaxH = (std::max)(m_h - 120, 240);
+  const int32_t w = (std::min)((std::max)(static_cast<int32_t>(origRect.right - origRect.left), 320), safeMaxW);
+  const int32_t h = (std::min)((std::max)(static_cast<int32_t>(origRect.bottom - origRect.top), 240), safeMaxH);
 
-  ShowWindow(target, SW_SHOWNORMAL);
-  SetWindowPos(target, HWND_TOP, rx, ry, w, h, SWP_SHOWWINDOW);
+  // Place restored window well inside physical monitor bounds (at least 60px from all edges)
+  // and reset WINDOWPLACEMENT so Windows never re-triggers Aero Snap (half-screen snap).
+  const int32_t minX = m_x + 60;
+  const int32_t maxX = (std::max)(minX, m_x + m_w - w - 60);
+  const int32_t minY = m_y + 40;
+  const int32_t maxY = (std::max)(minY, m_y + m_h - h - 60);
+  const int32_t rx = (std::max)(minX, (std::min)(static_cast<int32_t>(origRect.left), maxX));
+  const int32_t ry = (std::max)(minY, (std::min)(static_cast<int32_t>(origRect.top), maxY));
+
+  WINDOWPLACEMENT wp{};
+  wp.length = sizeof(wp);
+  if (GetWindowPlacement(target, &wp)) {
+    wp.flags = 0;
+    wp.showCmd = SW_SHOWNORMAL;
+    wp.rcNormalPosition = RECT{rx, ry, rx + w, ry + h};
+    SetWindowPlacement(target, &wp);
+  } else {
+    ShowWindow(target, SW_SHOWNORMAL);
+  }
+  SetWindowPos(target, HWND_TOP, rx, ry, w, h, SWP_SHOWWINDOW | SWP_NOOWNERZORDER);
   SetForegroundWindow(target);
 
   LOG_INFO(
@@ -1070,7 +1087,27 @@ bool MSWindowsComputer::injectWindowInput(
         : reqH;
     const int32_t finalW = (std::min)(reqW, maxW);
     const int32_t finalH = (std::min)(reqH, maxH);
+    if (IsZoomed(target) && (finalW < maxW - 32 || finalH < maxH - 32)) {
+      ShowWindow(target, SW_RESTORE);
+    }
     SetWindowPos(target, nullptr, 0, 0, finalW, finalH, SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER);
+    return true;
+  }
+
+  if (eventType == "unminimize") {
+    if (target == nullptr || !IsWindow(target)) {
+      return false;
+    }
+    ShowWindow(target, SW_RESTORE);
+    SetForegroundWindow(target);
+    return true;
+  }
+
+  if (eventType == "window_closed") {
+    if (target != nullptr && IsWindow(target)) {
+      PostMessageW(target, WM_CLOSE, 0, 0);
+    }
+    m_transferredOrigRects.erase(hwndValue);
     return true;
   }
 

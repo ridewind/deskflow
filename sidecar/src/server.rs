@@ -1,7 +1,7 @@
 use crate::capture_win::{CaptureError, CaptureStatus, WindowCapturer};
 use crate::protocol::{
     write_frame, DirtyTile, ServerControlRequest, ServerControlResponse, FRAME_FLAG_CLOSED,
-    FRAME_FLAG_KEYFRAME, TILE_SIZE,
+    FRAME_FLAG_KEYFRAME, FRAME_FLAG_MAXIMIZED, FRAME_FLAG_MINIMIZED, TILE_SIZE,
 };
 use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -188,15 +188,36 @@ fn handle_stream_client(mut stream: TcpStream, sessions: SessionMap) -> io::Resu
     let mut prev_frame: Vec<u8> = Vec::new();
     let mut prev_w: u16 = 0;
     let mut prev_h: u16 = 0;
+    let mut was_minimized = false;
+    let mut was_maximized = false;
     let mut tile_buf: Vec<u8> = Vec::with_capacity(TILE_SIZE * TILE_SIZE * 4);
     let frame_interval = Duration::from_millis(16);
 
     while !session.stop.load(Ordering::Relaxed) {
         let t0 = Instant::now();
-        let (w, h) = match capturer.capture_bgra(&mut curr_frame) {
-            Ok(CaptureStatus::Frame(w, h)) => (w, h),
+        let (w, h, maximized) = match capturer.capture_bgra(&mut curr_frame) {
+            Ok(CaptureStatus::Frame {
+                width,
+                height,
+                maximized,
+            }) => {
+                if was_minimized {
+                    was_minimized = false;
+                    // Force keyframe after unminimize.
+                    prev_frame.clear();
+                }
+                (width, height, maximized)
+            }
+            Ok(CaptureStatus::Minimized) => {
+                if !was_minimized {
+                    was_minimized = true;
+                    eprintln!("[sidecar-server] window minimized id={transfer_id}, notifying client");
+                    write_frame(&mut stream, 0, 0, FRAME_FLAG_MINIMIZED, &[])?;
+                }
+                thread::sleep(Duration::from_millis(50));
+                continue;
+            }
             Ok(CaptureStatus::NoChange) => {
-                // Event-driven DXGI idle: zero tile-diff work needed!
                 continue;
             }
             Err(CaptureError::WindowClosed) => {
@@ -213,6 +234,7 @@ fn handle_stream_client(mut stream: TcpStream, sessions: SessionMap) -> io::Resu
         };
 
         let is_keyframe = w != prev_w || h != prev_h || prev_frame.len() != curr_frame.len();
+        let max_state_changed = maximized != was_maximized;
         let mut dirty_tiles = Vec::new();
 
         let stride = (w as usize) * 4;
@@ -257,13 +279,17 @@ fn handle_stream_client(mut stream: TcpStream, sessions: SessionMap) -> io::Resu
             ty += TILE_SIZE;
         }
 
-        if !dirty_tiles.is_empty() {
-            let flags = if is_keyframe { FRAME_FLAG_KEYFRAME } else { 0u16 };
+        if !dirty_tiles.is_empty() || max_state_changed {
+            let mut flags = if is_keyframe { FRAME_FLAG_KEYFRAME } else { 0u16 };
+            if maximized {
+                flags |= FRAME_FLAG_MAXIMIZED;
+            }
             write_frame(&mut stream, w, h, flags, &dirty_tiles)?;
             prev_frame.clear();
             prev_frame.extend_from_slice(&curr_frame);
             prev_w = w;
             prev_h = h;
+            was_maximized = maximized;
         }
 
         let elapsed = t0.elapsed();
