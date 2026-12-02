@@ -1070,27 +1070,13 @@ bool MSWindowsComputer::injectWindowInput(
     }
   }
 
-  auto toAbsVirtualDesktop = [](int32_t px, int32_t py, LONG &outDx, LONG &outDy) {
-    const int32_t vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
-    const int32_t vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
-    const int32_t vw = (std::max)(GetSystemMetrics(SM_CXVIRTUALSCREEN), 1);
-    const int32_t vh = (std::max)(GetSystemMetrics(SM_CYVIRTUALSCREEN), 1);
-    outDx = static_cast<LONG>(((static_cast<int64_t>(px - vx) * 65535) + (vw / 2)) / (std::max)(vw - 1, 1));
-    outDy = static_cast<LONG>(((static_cast<int64_t>(py - vy) * 65535) + (vh / 2)) / (std::max)(vh - 1, 1));
-  };
-
   if (eventType == "mouse_move") {
     const int32_t relX = obj.value("x").toInt();
     const int32_t relY = obj.value("y").toInt();
     m_proxyCursorX = baseX + relX;
     m_proxyCursorY = baseY + relY;
     m_lastProxyInputMs = GetTickCount64();
-    INPUT input{};
-    input.type = INPUT_MOUSE;
-    toAbsVirtualDesktop(m_proxyCursorX, m_proxyCursorY, input.mi.dx, input.mi.dy);
-    input.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
-    input.mi.dwExtraInfo = MSWindowsHook::kInjectedExtraInfoMagic;
-    SendInput(1, &input, sizeof(INPUT));
+    warpCursorNoFlush(m_proxyCursorX, m_proxyCursorY);
     return true;
   }
 
@@ -1107,37 +1093,34 @@ bool MSWindowsComputer::injectWindowInput(
       SetForegroundWindow(target);
     }
 
-    INPUT inputs[2]{};
-    inputs[0].type = INPUT_MOUSE;
-    toAbsVirtualDesktop(m_proxyCursorX, m_proxyCursorY, inputs[0].mi.dx, inputs[0].mi.dy);
-    inputs[0].mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
-    inputs[0].mi.dwExtraInfo = MSWindowsHook::kInjectedExtraInfoMagic;
+    warpCursorNoFlush(m_proxyCursorX, m_proxyCursorY);
 
-    inputs[1].type = INPUT_MOUSE;
-    inputs[1].mi.dwExtraInfo = MSWindowsHook::kInjectedExtraInfoMagic;
+    INPUT input{};
+    input.type = INPUT_MOUSE;
+    input.mi.dwExtraInfo = MSWindowsHook::kInjectedExtraInfoMagic;
     switch (button) {
     case 1:
-      inputs[1].mi.dwFlags = down ? MOUSEEVENTF_LEFTDOWN : MOUSEEVENTF_LEFTUP;
+      input.mi.dwFlags = down ? MOUSEEVENTF_LEFTDOWN : MOUSEEVENTF_LEFTUP;
       break;
     case 2:
-      inputs[1].mi.dwFlags = down ? MOUSEEVENTF_MIDDLEDOWN : MOUSEEVENTF_MIDDLEUP;
+      input.mi.dwFlags = down ? MOUSEEVENTF_MIDDLEDOWN : MOUSEEVENTF_MIDDLEUP;
       break;
     case 3:
-      inputs[1].mi.dwFlags = down ? MOUSEEVENTF_RIGHTDOWN : MOUSEEVENTF_RIGHTUP;
+      input.mi.dwFlags = down ? MOUSEEVENTF_RIGHTDOWN : MOUSEEVENTF_RIGHTUP;
       break;
     case 4:
-      inputs[1].mi.dwFlags = down ? MOUSEEVENTF_XDOWN : MOUSEEVENTF_XUP;
-      inputs[1].mi.mouseData = XBUTTON1;
+      input.mi.dwFlags = down ? MOUSEEVENTF_XDOWN : MOUSEEVENTF_XUP;
+      input.mi.mouseData = XBUTTON1;
       break;
     case 5:
-      inputs[1].mi.dwFlags = down ? MOUSEEVENTF_XDOWN : MOUSEEVENTF_XUP;
-      inputs[1].mi.mouseData = XBUTTON2;
+      input.mi.dwFlags = down ? MOUSEEVENTF_XDOWN : MOUSEEVENTF_XUP;
+      input.mi.mouseData = XBUTTON2;
       break;
     default:
       return false;
     }
 
-    SendInput(2, inputs, sizeof(INPUT));
+    SendInput(1, &input, sizeof(INPUT));
     return true;
   }
 
@@ -1146,13 +1129,11 @@ bool MSWindowsComputer::injectWindowInput(
     const int32_t relY = obj.value("y").toInt();
     const int32_t dx = obj.value("dx").toInt();
     const int32_t dy = obj.value("dy").toInt();
+    m_proxyCursorX = baseX + relX;
+    m_proxyCursorY = baseY + relY;
+    m_lastProxyInputMs = GetTickCount64();
 
-    INPUT moveIn{};
-    moveIn.type = INPUT_MOUSE;
-    toAbsVirtualDesktop(baseX + relX, baseY + relY, moveIn.mi.dx, moveIn.mi.dy);
-    moveIn.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
-    moveIn.mi.dwExtraInfo = MSWindowsHook::kInjectedExtraInfoMagic;
-    SendInput(1, &moveIn, sizeof(INPUT));
+    warpCursorNoFlush(m_proxyCursorX, m_proxyCursorY);
 
     if (dy != 0) {
       INPUT wheel{};

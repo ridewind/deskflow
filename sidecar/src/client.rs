@@ -397,7 +397,6 @@ impl ApplicationHandler<UserEvent> for ClientApp {
             }
             WindowEvent::Resized(new_size) => {
                 let mut resize_ev = None;
-                let mut restore_tid = None;
                 if let Some(state) = self.windows_by_id.get_mut(&window_id) {
                     let nw = new_size.width.max(200);
                     let nh = new_size.height.max(150);
@@ -405,48 +404,23 @@ impl ApplicationHandler<UserEvent> for ClientApp {
                     let delta_w = (nw as i32 - prev_w as i32).abs();
                     let delta_h = (nh as i32 - prev_h as i32).abs();
 
-                    // Detect GNOME left-edge half-screen snap right after user dragged titlebar (Wayland):
-                    // instead of snapping Windows to half-screen, treat it as intent to return to Windows!
-                    let just_dragged = state
-                        .last_drag_start
-                        .map(|t| t.elapsed() <= Duration::from_secs(3))
-                        .unwrap_or(false);
-                    if just_dragged && !state.window.is_maximized() {
-                        if let Some(mon) = state.window.current_monitor() {
-                            let ms = mon.size();
-                            let half_w = (ms.width / 2) as i32;
-                            let is_half_width = ((nw as i32) - half_w).abs() <= 40;
-                            let is_near_full_h = nh >= ms.height.saturating_sub(140);
-                            if is_half_width && is_near_full_h {
-                                state.last_drag_start = None;
-                                restore_tid = Some(state.transfer_id);
-                            }
+                    let is_max = state.window.is_maximized();
+                    let big_jump = delta_w >= 80 || delta_h >= 80;
+                    if (delta_w >= 4 || delta_h >= 4)
+                        && (big_jump || state.last_resize_sent.elapsed() >= Duration::from_millis(80))
+                    {
+                        if !is_max {
+                            state.normal_size = (nw, nh);
                         }
+                        state.last_requested_size = (nw, nh);
+                        state.last_resize_sent = Instant::now();
+                        resize_ev = Some(ClientInputEvent::Resize {
+                            transfer_id: state.transfer_id,
+                            w: nw,
+                            h: nh,
+                        });
                     }
-
-                    if restore_tid.is_none() {
-                        let is_max = state.window.is_maximized();
-                        let big_jump = delta_w >= 80 || delta_h >= 80;
-                        if (delta_w >= 4 || delta_h >= 4)
-                            && (big_jump || state.last_resize_sent.elapsed() >= Duration::from_millis(80))
-                        {
-                            if !is_max {
-                                state.normal_size = (nw, nh);
-                            }
-                            state.last_requested_size = (nw, nh);
-                            state.last_resize_sent = Instant::now();
-                            resize_ev = Some(ClientInputEvent::Resize {
-                                transfer_id: state.transfer_id,
-                                w: nw,
-                                h: nh,
-                            });
-                        }
-                        state.window.request_redraw();
-                    }
-                }
-                if let Some(tid) = restore_tid {
-                    self.request_restore(tid);
-                    return;
+                    state.window.request_redraw();
                 }
                 if let Some(ev) = resize_ev {
                     self.emit_input(ev);
