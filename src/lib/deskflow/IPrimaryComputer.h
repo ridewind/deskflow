@@ -9,6 +9,7 @@
 #pragma once
 
 #include "deskflow/DragWindowInfo.h"
+#include <vector>
 #include "deskflow/KeyTypes.h"
 #include "deskflow/MouseTypes.h"
 
@@ -205,6 +206,16 @@ public:
   virtual bool restoreWindowFromVirtualMonitor(uint64_t hwnd)
   {
     (void)hwnd;
+    return false;
+  }
+
+  //! Find a newly opened visible top-level window sitting on the virtual monitor that is not yet tracked
+  virtual bool findUntrackedVirtualMonitorWindow(
+      const std::vector<uint64_t> &trackedHwnds, deskflow::DragWindowInfo &info
+  ) const
+  {
+    (void)trackedHwnds;
+    (void)info;
     return false;
   }
 

@@ -411,6 +411,16 @@ bool Computer::restoreWindowFromVirtualMonitor(uint64_t hwnd)
   return m_computer->restoreWindowFromVirtualMonitor(hwnd);
 }
 
+bool Computer::findUntrackedVirtualMonitorWindow(
+    const std::vector<uint64_t> &trackedHwnds, DragWindowInfo &info
+) const
+{
+  if (!m_isPrimary || m_computer == nullptr) {
+    return false;
+  }
+  return m_computer->findUntrackedVirtualMonitorWindow(trackedHwnds, info);
+}
+
 bool Computer::injectWindowInput(uint64_t hwnd, int32_t winX, int32_t winY, const std::string &inputJson)
 {
   if (!m_isPrimary || m_computer == nullptr) {

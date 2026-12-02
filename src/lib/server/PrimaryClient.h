@@ -8,6 +8,7 @@
 #pragma once
 
 #include "deskflow/DragWindowInfo.h"
+#include <vector>
 #include "server/BaseClientProxy.h"
 
 namespace deskflow {
@@ -100,6 +101,7 @@ public:
   bool cancelLocalWindowDrag(uint64_t hwnd);
   bool moveWindowToVirtualMonitor(uint64_t hwnd, int32_t &outX, int32_t &outY, int32_t &outW, int32_t &outH);
   bool restoreWindowFromVirtualMonitor(uint64_t hwnd);
+  bool findUntrackedVirtualMonitorWindow(const std::vector<uint64_t> &trackedHwnds, deskflow::DragWindowInfo &info) const;
   bool injectWindowInput(uint64_t hwnd, int32_t winX, int32_t winY, const std::string &inputJson);
 
   //@}

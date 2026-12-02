@@ -901,6 +901,131 @@ bool MSWindowsComputer::restoreWindowFromVirtualMonitor(uint64_t hwndValue)
   return true;
 }
 
+namespace {
+bool getVisibleWindowRect(HWND hwnd, RECT &outRect)
+{
+  using DwmGetWindowAttributeFn = HRESULT(WINAPI *)(HWND, DWORD, PVOID, DWORD);
+  static const DwmGetWindowAttributeFn dwmGetAttr = []() -> DwmGetWindowAttributeFn {
+    HMODULE mod = LoadLibraryW(L"dwmapi.dll");
+    return mod ? reinterpret_cast<DwmGetWindowAttributeFn>(GetProcAddress(mod, "DwmGetWindowAttribute")) : nullptr;
+  }();
+  constexpr DWORD kDwmwaExtendedFrameBounds = 9;
+  if (dwmGetAttr != nullptr &&
+      SUCCEEDED(dwmGetAttr(hwnd, kDwmwaExtendedFrameBounds, &outRect, sizeof(RECT)))) {
+    return true;
+  }
+  return GetWindowRect(hwnd, &outRect) != FALSE;
+}
+
+std::string getWinTitleUtf8(HWND hwnd)
+{
+  const int length = GetWindowTextLengthW(hwnd);
+  if (length <= 0) {
+    return {};
+  }
+  std::wstring wide(static_cast<size_t>(length) + 1, L'\0');
+  const int copied = GetWindowTextW(hwnd, wide.data(), length + 1);
+  if (copied <= 0) {
+    return {};
+  }
+  const int utf8Len = WideCharToMultiByte(CP_UTF8, 0, wide.c_str(), copied, nullptr, 0, nullptr, nullptr);
+  if (utf8Len <= 0) {
+    return {};
+  }
+  std::string utf8(static_cast<size_t>(utf8Len), '\0');
+  WideCharToMultiByte(CP_UTF8, 0, wide.c_str(), copied, utf8.data(), utf8Len, nullptr, nullptr);
+  return utf8;
+}
+
+struct VirtualWindowScanCtx
+{
+  RECT virtualRect;
+  const std::vector<uint64_t> *tracked;
+  bool found = false;
+  deskflow::DragWindowInfo info;
+};
+
+BOOL CALLBACK enumVirtualWindowsProc(HWND hwnd, LPARAM lParam)
+{
+  auto *ctx = reinterpret_cast<VirtualWindowScanCtx *>(lParam);
+  if (ctx->found || !IsWindowVisible(hwnd) || IsIconic(hwnd)) {
+    return TRUE;
+  }
+  const LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+  const LONG_PTR exStyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+  if ((style & WS_CHILD) != 0 || (exStyle & WS_EX_TOOLWINDOW) != 0 || GetWindow(hwnd, GW_OWNER) != nullptr) {
+    return TRUE;
+  }
+
+  wchar_t cls[128] = {};
+  if (GetClassNameW(hwnd, cls, 128) > 0) {
+    if (wcscmp(cls, L"Progman") == 0 || wcscmp(cls, L"WorkerW") == 0 ||
+        wcscmp(cls, L"Shell_TrayWnd") == 0 || wcscmp(cls, L"Shell_SecondaryTrayWnd") == 0 ||
+        wcscmp(cls, L"ApplicationFrameWindow") == 0) {
+      // Allow UWP ApplicationFrameWindow only if it has a real title
+      if (wcscmp(cls, L"ApplicationFrameWindow") != 0 || GetWindowTextLengthW(hwnd) <= 0) {
+        return TRUE;
+      }
+    }
+  }
+
+  const uint64_t hwndVal = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(hwnd));
+  for (uint64_t trackedId : *ctx->tracked) {
+    if (trackedId == hwndVal) {
+      return TRUE;
+    }
+  }
+
+  RECT r{};
+  if (!getVisibleWindowRect(hwnd, r)) {
+    return TRUE;
+  }
+  const int32_t w = static_cast<int32_t>(r.right - r.left);
+  const int32_t h = static_cast<int32_t>(r.bottom - r.top);
+  if (w < 200 || h < 150) {
+    return TRUE;
+  }
+
+  const int32_t cx = static_cast<int32_t>(r.left) + (w / 2);
+  const int32_t cy = static_cast<int32_t>(r.top) + (h / 2);
+  if (cx >= ctx->virtualRect.left && cx < ctx->virtualRect.right &&
+      cy >= ctx->virtualRect.top && cy < ctx->virtualRect.bottom) {
+    ctx->found = true;
+    ctx->info.hwnd = hwndVal;
+    ctx->info.title = getWinTitleUtf8(hwnd);
+    if (ctx->info.title.empty()) {
+      ctx->info.title = "Windows App";
+    }
+    ctx->info.x = static_cast<int32_t>(r.left);
+    ctx->info.y = static_cast<int32_t>(r.top);
+    ctx->info.width = w;
+    ctx->info.height = h;
+    ctx->info.dpi = 96;
+    return FALSE;
+  }
+
+  return TRUE;
+}
+} // namespace
+
+bool MSWindowsComputer::findUntrackedVirtualMonitorWindow(
+    const std::vector<uint64_t> &trackedHwnds, deskflow::DragWindowInfo &info
+) const
+{
+  if (!m_isPrimary || !m_hasVirtualMonitor) {
+    return false;
+  }
+  VirtualWindowScanCtx ctx{};
+  ctx.virtualRect = m_virtualMonitorRect;
+  ctx.tracked = &trackedHwnds;
+  EnumWindows(&enumVirtualWindowsProc, reinterpret_cast<LPARAM>(&ctx));
+  if (ctx.found) {
+    info = ctx.info;
+    return true;
+  }
+  return false;
+}
+
 bool MSWindowsComputer::injectWindowInput(
     uint64_t hwndValue, int32_t winX, int32_t winY, const std::string &inputJson
 )
@@ -921,7 +1046,7 @@ bool MSWindowsComputer::injectWindowInput(
   int32_t baseY = winY;
   if (target != nullptr && IsWindow(target)) {
     RECT r{};
-    if (GetWindowRect(target, &r)) {
+    if (getVisibleWindowRect(target, r)) {
       baseX = static_cast<int32_t>(r.left);
       baseY = static_cast<int32_t>(r.top);
     }
@@ -1079,18 +1204,35 @@ bool MSWindowsComputer::injectWindowInput(
     }
     const int32_t reqW = (std::max)(obj.value("w").toInt(0), 200);
     const int32_t reqH = (std::max)(obj.value("h").toInt(0), 150);
+    const int32_t vLeft = m_hasVirtualMonitor ? static_cast<int32_t>(m_virtualMonitorRect.left) : baseX;
+    const int32_t vTop = m_hasVirtualMonitor ? static_cast<int32_t>(m_virtualMonitorRect.top) : baseY;
     const int32_t maxW = m_hasVirtualMonitor
-        ? (std::max)(static_cast<int32_t>(m_virtualMonitorRect.right - m_virtualMonitorRect.left) - 16, 320)
+        ? (std::max)(static_cast<int32_t>(m_virtualMonitorRect.right - m_virtualMonitorRect.left), 320)
         : reqW;
     const int32_t maxH = m_hasVirtualMonitor
-        ? (std::max)(static_cast<int32_t>(m_virtualMonitorRect.bottom - m_virtualMonitorRect.top) - 16, 240)
+        ? (std::max)(static_cast<int32_t>(m_virtualMonitorRect.bottom - m_virtualMonitorRect.top), 240)
         : reqH;
-    const int32_t finalW = (std::min)(reqW, maxW);
-    const int32_t finalH = (std::min)(reqH, maxH);
-    if (IsZoomed(target) && (finalW < maxW - 32 || finalH < maxH - 32)) {
-      ShowWindow(target, SW_RESTORE);
+
+    // Compensate for invisible Windows 10/11 DWM border so the visible frame matches Ubuntu's requested size 1:1.
+    RECT winRect{};
+    RECT visRect{};
+    int32_t extraW = 0;
+    int32_t extraH = 0;
+    if (GetWindowRect(target, &winRect) && getVisibleWindowRect(target, visRect)) {
+      extraW = (std::max)(0, static_cast<int32_t>((winRect.right - winRect.left) - (visRect.right - visRect.left)));
+      extraH = (std::max)(0, static_cast<int32_t>((winRect.bottom - winRect.top) - (visRect.bottom - visRect.top)));
     }
-    SetWindowPos(target, nullptr, 0, 0, finalW, finalH, SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER);
+
+    const int32_t finalW = (std::min)(reqW + extraW, maxW + extraW);
+    const int32_t finalH = (std::min)(reqH + extraH, maxH + extraH);
+    const bool wasZoomed = IsZoomed(target) != FALSE;
+    if (wasZoomed) {
+      ShowWindow(target, SW_RESTORE);
+      // Anchor at virtual monitor top-left so maximized Ubuntu window fills 100% cleanly without shrinking back.
+      SetWindowPos(target, HWND_TOP, vLeft, vTop, finalW, finalH, SWP_NOACTIVATE | SWP_NOZORDER);
+    } else {
+      SetWindowPos(target, nullptr, 0, 0, finalW, finalH, SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER);
+    }
     return true;
   }
 

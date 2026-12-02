@@ -155,11 +155,22 @@ Server::Server(ServerConfig &config, PrimaryClient *primaryClient, deskflow::Com
 
 #ifdef _WIN32
   std::thread([]() { deskflow::WindowSidecarClient::ensureSidecarRunning(true, 24810); }).detach();
+  m_virtualMonitorScanTimer = m_events->newTimer(1.0, nullptr);
+  m_events->addHandler(EventTypes::Timer, m_virtualMonitorScanTimer, [this](const auto &) {
+    scanVirtualMonitorWindows();
+  });
 #endif
 }
 
 Server::~Server()
 {
+#ifdef _WIN32
+  if (m_virtualMonitorScanTimer != nullptr) {
+    m_events->removeHandler(EventTypes::Timer, m_virtualMonitorScanTimer);
+    m_events->deleteTimer(m_virtualMonitorScanTimer);
+    m_virtualMonitorScanTimer = nullptr;
+  }
+#endif
   restoreTransferredWindows("");
 #ifdef _WIN32
   deskflow::WindowSidecarClient::stopManagedSidecar();
@@ -396,6 +407,123 @@ void Server::restoreTransferredWindows(const std::string &clientName)
         static_cast<unsigned long long>(hwnd), it->second.clientName.c_str()
     );
     it = m_transferredWindows.erase(it);
+  }
+}
+
+void Server::startWindowTransferToClient(
+    BaseClientProxy *dst, const deskflow::DragWindowInfo &dragInfo, int32_t entryX, int32_t entryY,
+    bool moveIntoVirtualMonitor
+)
+{
+  int32_t vx = dragInfo.x;
+  int32_t vy = dragInfo.y;
+  int32_t vw = dragInfo.width;
+  int32_t vh = dragInfo.height;
+  bool onVirtual = !moveIntoVirtualMonitor;
+  if (moveIntoVirtualMonitor) {
+    onVirtual = m_primaryClient->moveWindowToVirtualMonitor(dragInfo.hwnd, vx, vy, vw, vh);
+  }
+
+  const uint32_t transferId = m_nextWindowTransferId++;
+  const uint32_t flags = onVirtual ? 0x2u : 0x1u;
+
+  uint16_t streamPort = 24820;
+  const std::string sidecarReq =
+      std::string("{\"cmd\":\"start_stream\",\"transferId\":") + std::to_string(transferId) +
+      ",\"hwnd\":" + std::to_string(dragInfo.hwnd) + ",\"x\":" + std::to_string(vx) +
+      ",\"y\":" + std::to_string(vy) + ",\"w\":" + std::to_string(vw) +
+      ",\"h\":" + std::to_string(vh) + ",\"dpi\":" + std::to_string(dragInfo.dpi) + "}";
+  std::thread([sidecarReq]() {
+    std::string sidecarReply;
+    if (deskflow::WindowSidecarClient::sendCommandAndReadReply(24810, sidecarReq, sidecarReply, 150)) {
+      LOG_INFO("windows sidecar start_stream reply: %s", sidecarReply.c_str());
+    } else {
+      LOG_WARN("windows sidecar not reachable on 127.0.0.1:24810 (continuing with signaling only)");
+    }
+  }).detach();
+
+  m_transferredWindows[transferId] = TransferredWindow{dragInfo.hwnd, dst->getName(), vx, vy, vw, vh};
+
+  std::string escapedTitle;
+  escapedTitle.reserve(dragInfo.title.size());
+  for (unsigned char ch : dragInfo.title) {
+    switch (ch) {
+    case '"':
+      escapedTitle += "\\\"";
+      break;
+    case '\\':
+      escapedTitle += "\\\\";
+      break;
+    case '\n':
+      escapedTitle += "\\n";
+      break;
+    case '\r':
+      escapedTitle += "\\r";
+      break;
+    case '\t':
+      escapedTitle += "\\t";
+      break;
+    default:
+      if (ch >= 0x20) {
+        escapedTitle.push_back(static_cast<char>(ch));
+      }
+      break;
+    }
+  }
+
+  char hexHwnd[32] = {};
+  std::snprintf(hexHwnd, sizeof(hexHwnd), "0x%llx", static_cast<unsigned long long>(dragInfo.hwnd));
+  const std::string metadataJson =
+      std::string("{\"hwnd\":\"") + hexHwnd + "\",\"title\":\"" + escapedTitle +
+      "\",\"w\":" + std::to_string(vw) + ",\"h\":" + std::to_string(vh) +
+      ",\"vx\":" + std::to_string(vx) + ",\"vy\":" + std::to_string(vy) +
+      ",\"dpi\":" + std::to_string(dragInfo.dpi) + ",\"port\":" + std::to_string(streamPort) +
+      ",\"phase\":2}";
+
+  LOG_INFO(
+      "window transfer -> \"%s\": id=%u hwnd=%s title=\"%s\" size=%dx%d dpi=%u entry=(%d,%d)",
+      dst->getName().c_str(), transferId, hexHwnd, dragInfo.title.c_str(), vw, vh, dragInfo.dpi, entryX, entryY
+  );
+
+  dst->sendWindowTransfer(
+      transferId, flags, static_cast<int16_t>(entryX), static_cast<int16_t>(entryY), metadataJson
+  );
+}
+
+void Server::scanVirtualMonitorWindows()
+{
+  std::vector<uint64_t> tracked;
+  tracked.reserve(m_transferredWindows.size());
+  for (const auto &[id, win] : m_transferredWindows) {
+    tracked.push_back(win.hwnd);
+  }
+
+  deskflow::DragWindowInfo info;
+  if (!m_primaryClient->findUntrackedVirtualMonitorWindow(tracked, info)) {
+    return;
+  }
+
+  // Pick a connected remote client (prefer the primary's right-side neighbor).
+  BaseClientProxy *targetClient = nullptr;
+  for (const auto &[name, proxy] : m_clients) {
+    if (proxy != nullptr && proxy != m_primaryClient) {
+      targetClient = proxy;
+      break;
+    }
+  }
+
+  if (targetClient != nullptr) {
+    LOG_INFO(
+        "detected newly opened window on virtual monitor: hwnd=0x%llx title=\"%s\", auto-syncing to \"%s\"",
+        static_cast<unsigned long long>(info.hwnd), info.title.c_str(), targetClient->getName().c_str()
+    );
+    startWindowTransferToClient(targetClient, info, 80, 300, false);
+  } else {
+    LOG_INFO(
+        "detected untracked window on virtual monitor with no client connected: hwnd=0x%llx, restoring to primary",
+        static_cast<unsigned long long>(info.hwnd)
+    );
+    m_primaryClient->restoreWindowFromVirtualMonitor(info.hwnd);
   }
 }
 

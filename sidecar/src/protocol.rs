@@ -63,6 +63,7 @@ pub enum ClientControlRequest {
         #[serde(rename = "transferId")]
         transfer_id: u32,
     },
+    RestoreAll,
 }
 
 #[derive(Debug, Serialize, Clone)]

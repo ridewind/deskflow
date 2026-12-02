@@ -12,6 +12,7 @@
 #include "base/Stopwatch.h"
 #include "common/NetworkProtocol.h"
 #include "deskflow/Clipboard.h"
+#include "deskflow/DragWindowInfo.h"
 #include "deskflow/ClipboardTypes.h"
 #include "deskflow/KeyTypes.h"
 #include "deskflow/MouseTypes.h"
@@ -470,6 +471,11 @@ private:
   bool m_disableLockToComputer = false;
   bool m_enableClipboard = true;
   void restoreTransferredWindows(const std::string &clientName);
+  void scanVirtualMonitorWindows();
+  void startWindowTransferToClient(
+      BaseClientProxy *dst, const deskflow::DragWindowInfo &dragInfo, int32_t entryX, int32_t entryY,
+      bool moveIntoVirtualMonitor
+  );
 
   struct TransferredWindow
   {
@@ -482,4 +488,5 @@ private:
   };
   uint32_t m_nextWindowTransferId = 1;
   std::map<uint32_t, TransferredWindow> m_transferredWindows;
+  EventQueueTimer *m_virtualMonitorScanTimer = nullptr;
 };

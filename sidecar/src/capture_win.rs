@@ -7,6 +7,7 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAPPED_SUBRESOURCE,
     D3D11_MAP_READ, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
 };
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory1, IDXGIOutput1, IDXGIOutputDuplication,
@@ -334,7 +335,15 @@ impl WindowCapturer {
                 }
                 maximized = IsZoomed(self.hwnd).as_bool();
                 let mut rect = RECT::default();
-                if GetWindowRect(self.hwnd, &mut rect).is_ok() {
+                let got_rect = DwmGetWindowAttribute(
+                    self.hwnd,
+                    DWMWA_EXTENDED_FRAME_BOUNDS,
+                    &mut rect as *mut RECT as *mut core::ffi::c_void,
+                    std::mem::size_of::<RECT>() as u32,
+                )
+                .is_ok()
+                    || GetWindowRect(self.hwnd, &mut rect).is_ok();
+                if got_rect {
                     let rw = (rect.right - rect.left).max(1) as u32;
                     let rh = (rect.bottom - rect.top).max(1) as u32;
                     if rw <= 7680 && rh <= 4320 {

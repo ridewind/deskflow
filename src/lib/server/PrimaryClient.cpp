@@ -91,6 +91,13 @@ bool PrimaryClient::restoreWindowFromVirtualMonitor(uint64_t hwnd)
   return m_computer->restoreWindowFromVirtualMonitor(hwnd);
 }
 
+bool PrimaryClient::findUntrackedVirtualMonitorWindow(
+    const std::vector<uint64_t> &trackedHwnds, deskflow::DragWindowInfo &info
+) const
+{
+  return m_computer->findUntrackedVirtualMonitorWindow(trackedHwnds, info);
+}
+
 bool PrimaryClient::injectWindowInput(uint64_t hwnd, int32_t winX, int32_t winY, const std::string &inputJson)
 {
   return m_computer->injectWindowInput(hwnd, winX, winY, inputJson);

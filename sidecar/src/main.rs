@@ -9,10 +9,11 @@ mod server;
 mod client;
 
 fn print_usage() {
-    eprintln!("deskflow-window-sidecar v0.2.1");
+    eprintln!("deskflow-window-sidecar v0.2.2");
     eprintln!("Usage:");
-    eprintln!("  Windows server mode: deskflow-window-sidecar --mode server [--control 127.0.0.1:24810] [--stream 0.0.0.0:24820]");
-    eprintln!("  Ubuntu client mode:  deskflow-window-sidecar --mode client [--control 127.0.0.1:24811]");
+    eprintln!("  Windows server mode:  deskflow-window-sidecar --mode server [--control 127.0.0.1:24810] [--stream 0.0.0.0:24820]");
+    eprintln!("  Ubuntu client mode:   deskflow-window-sidecar --mode client [--control 127.0.0.1:24811]");
+    eprintln!("  Release all windows:  deskflow-window-sidecar --mode release [--control 127.0.0.1:24811]");
 }
 
 #[cfg(windows)]
@@ -23,6 +24,15 @@ fn enable_dpi_awareness() {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
+}
+
+fn send_release_all(control_addr: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::net::TcpStream;
+    let mut stream = TcpStream::connect(control_addr)?;
+    let _ = stream.set_nodelay(true);
+    stream.write_all(b"{\"cmd\":\"restore_all\"}\n")?;
+    stream.flush()
 }
 
 fn main() {
@@ -84,6 +94,13 @@ fn main() {
             let ctrl = control_addr.unwrap_or_else(|| protocol::DEFAULT_CLIENT_CONTROL_ADDR.to_string());
             if let Err(e) = client::run_client(&ctrl) {
                 eprintln!("[sidecar-client] fatal error: {e}");
+                std::process::exit(1);
+            }
+        }
+        "release" => {
+            let ctrl = control_addr.unwrap_or_else(|| protocol::DEFAULT_CLIENT_CONTROL_ADDR.to_string());
+            if let Err(e) = send_release_all(&ctrl) {
+                eprintln!("[sidecar-release] failed to notify {ctrl}: {e}");
                 std::process::exit(1);
             }
         }

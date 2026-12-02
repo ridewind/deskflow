@@ -17,7 +17,9 @@ use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
-use winit::window::{CursorIcon, ResizeDirection, Window, WindowAttributes, WindowId};
+use winit::platform::wayland::WindowAttributesExtWayland;
+use winit::platform::x11::WindowAttributesExtX11;
+use winit::window::{CursorIcon, Icon, ResizeDirection, Window, WindowAttributes, WindowId};
 
 // Top titlebar region intercepted locally for Ubuntu-side window dragging.
 const TITLEBAR_DRAG_HEIGHT: i32 = 34;
@@ -41,6 +43,7 @@ enum UserEvent {
     CloseWindow {
         transfer_id: u32,
     },
+    RestoreAll,
     MinimizeWindow {
         transfer_id: u32,
     },
@@ -225,12 +228,25 @@ impl ApplicationHandler<UserEvent> for ClientApp {
                 let pos_x = entry_x.max(24);
                 let pos_y = (entry_y - (height as i32 / 2)).max(24);
 
-                let attrs = WindowAttributes::default()
+                let mut attrs = WindowAttributes::default()
                     .with_title(format!("{title} [Deskflow]"))
                     .with_inner_size(PhysicalSize::new(width, height))
                     .with_position(PhysicalPosition::new(pos_x, pos_y))
                     .with_decorations(false)
                     .with_resizable(true);
+                attrs = WindowAttributesExtWayland::with_name(
+                    attrs,
+                    "org.deskflow.remote-window",
+                    "org.deskflow.remote-window",
+                );
+                attrs = WindowAttributesExtX11::with_name(
+                    attrs,
+                    "org.deskflow.remote-window",
+                    "org.deskflow.remote-window",
+                );
+                if let Some(icon) = build_remote_window_icon() {
+                    attrs = attrs.with_window_icon(Some(icon));
+                }
 
                 let window = match event_loop.create_window(attrs) {
                     Ok(win) => Rc::new(win),
@@ -304,6 +320,12 @@ impl ApplicationHandler<UserEvent> for ClientApp {
             UserEvent::CloseWindow { transfer_id } => {
                 self.close_transfer(transfer_id);
             }
+            UserEvent::RestoreAll => {
+                let ids: Vec<u32> = self.id_by_transfer.keys().copied().collect();
+                for tid in ids {
+                    self.request_restore(tid);
+                }
+            }
             UserEvent::MinimizeWindow { transfer_id } => {
                 if let Some(&win_id) = self.id_by_transfer.get(&transfer_id) {
                     if let Some(state) = self.windows_by_id.get_mut(&win_id) {
@@ -318,9 +340,13 @@ impl ApplicationHandler<UserEvent> for ClientApp {
             } => {
                 if let Some(&win_id) = self.id_by_transfer.get(&transfer_id) {
                     if let Some(state) = self.windows_by_id.get_mut(&win_id) {
-                        if state.remote_maximized != maximized {
-                            state.remote_maximized = maximized;
-                            state.window.set_maximized(maximized);
+                        // Only maximize Ubuntu window when Windows enters zoomed state;
+                        // Windows exits zoomed state right after Ubuntu sends exact maximized inner_size.
+                        if maximized && !state.remote_maximized {
+                            state.remote_maximized = true;
+                            state.window.set_maximized(true);
+                        } else if !maximized && !state.window.is_maximized() {
+                            state.remote_maximized = false;
                         }
                     }
                 }
@@ -777,6 +803,9 @@ pub fn run_client(control_addr: &str) -> io::Result<()> {
                     Ok(ClientControlRequest::CloseWindow { transfer_id }) => {
                         let _ = proxy.send_event(UserEvent::CloseWindow { transfer_id });
                     }
+                    Ok(ClientControlRequest::RestoreAll) => {
+                        let _ = proxy.send_event(UserEvent::RestoreAll);
+                    }
                     Err(e) => {
                         eprintln!("[sidecar-client] invalid control json: {e}");
                     }
@@ -884,4 +913,36 @@ fn keycode_to_win_vk(code: KeyCode) -> Option<u16> {
         KeyCode::SuperRight => 0x5C,
         _ => return None,
     })
+}
+
+fn build_remote_window_icon() -> Option<Icon> {
+    const SIZE: u32 = 32;
+    let mut rgba = vec![0u8; (SIZE * SIZE * 4) as usize];
+    for y in 0..SIZE {
+        for x in 0..SIZE {
+            let idx = ((y * SIZE + x) * 4) as usize;
+            // Rounded blue badge with a crisp white window glyph inside
+            let dx = (x as i32 - 16).abs();
+            let dy = (y as i32 - 16).abs();
+            let in_badge = dx <= 13 && dy <= 13 && (dx + dy) <= 23;
+            if !in_badge {
+                continue;
+            }
+            let in_window_frame = (x >= 7 && x <= 24 && y >= 8 && y <= 23);
+            let is_border = in_window_frame && (x <= 8 || x >= 23 || y <= 11 || y >= 22);
+            if is_border {
+                rgba[idx] = 255;
+                rgba[idx + 1] = 255;
+                rgba[idx + 2] = 255;
+                rgba[idx + 3] = 255;
+            } else {
+                // Deskflow accent blue (#2563EB)
+                rgba[idx] = 37;
+                rgba[idx + 1] = 99;
+                rgba[idx + 2] = 235;
+                rgba[idx + 3] = 255;
+            }
+        }
+    }
+    Icon::from_rgba(rgba, SIZE, SIZE).ok()
 }
