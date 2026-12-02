@@ -123,21 +123,18 @@ bool MSWindowsWindowDragTracker::cancelLocalDrag(uint64_t hwndValue)
   const bool leftButtonDown = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
 
   if (inMoveSize || leftButtonDown) {
-    // Press ESC first so Windows cancels any Aero Snap (half-screen snap) preview before releasing left mouse button.
-    INPUT inputs[3]{};
-    inputs[0].type = INPUT_KEYBOARD;
-    inputs[0].ki.wVk = VK_ESCAPE;
-    inputs[0].ki.wScan = static_cast<WORD>(MapVirtualKeyW(VK_ESCAPE, MAPVK_VK_TO_VSC));
-    inputs[0].ki.dwExtraInfo = MSWindowsHook::kInjectedExtraInfoMagic;
+    // Pull cursor slightly inward from the screen edge before releasing LEFTUP so Windows cancels
+    // Aero Snap preview WITHOUT sending VK_ESCAPE (which would close dialogs like WeChat Image Viewer / Settings!).
+    POINT pt{};
+    if (GetCursorPos(&pt)) {
+      SetCursorPos(pt.x - 24, pt.y);
+    }
 
-    inputs[1] = inputs[0];
-    inputs[1].ki.dwFlags = KEYEVENTF_KEYUP;
-
-    inputs[2].type = INPUT_MOUSE;
-    inputs[2].mi.dwFlags = MOUSEEVENTF_LEFTUP;
-    inputs[2].mi.dwExtraInfo = MSWindowsHook::kInjectedExtraInfoMagic;
-
-    SendInput(3, inputs, sizeof(INPUT));
+    INPUT input{};
+    input.type = INPUT_MOUSE;
+    input.mi.dwFlags = MOUSEEVENTF_LEFTUP;
+    input.mi.dwExtraInfo = MSWindowsHook::kInjectedExtraInfoMagic;
+    SendInput(1, &input, sizeof(INPUT));
   }
 
   LOG_DEBUG("canceled local window drag for hwnd=0x%llx", static_cast<unsigned long long>(hwndValue));
