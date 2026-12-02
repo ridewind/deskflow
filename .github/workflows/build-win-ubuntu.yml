@@ -133,6 +133,28 @@ jobs:
           sudo ninja -C /tmp/libei/build install
 
           git clone --depth 1 --branch 0.10.0 https://github.com/flatpak/libportal.git /tmp/libportal
+          python3 - << 'PYEOF'
+          p = "/tmp/libportal/libportal/clipboard.c"
+          src = open(p, "r", encoding="utf-8").read()
+          old_decl = '  g_autoptr(GVariant) variant = NULL;'
+          new_decl = '''  g_autoptr(GVariant) variant = NULL;
+            g_autoptr(GVariant) mime_types_tuple = NULL;
+            g_autoptr(GVariant) mime_types_inner = NULL;'''
+          old_lookup = '  g_variant_lookup (variant, "mime_types", "^a&s", &mime_types);'
+          new_lookup = '''  if (!g_variant_lookup (variant, "mime_types", "^a&s", &mime_types))
+              {
+                /* Work around xdg-desktop-portal-gnome 46.x sending "(as)" tuple instead of "as" */
+                mime_types_tuple = g_variant_lookup_value (variant, "mime_types", G_VARIANT_TYPE ("(as)"));
+                if (mime_types_tuple)
+                  {
+                    mime_types_inner = g_variant_get_child_value (mime_types_tuple, 0);
+                    mime_types = g_variant_get_strv (mime_types_inner, NULL);
+                  }
+              }'''
+          assert old_decl in src and old_lookup in src, "Expected patterns not found in libportal/clipboard.c"
+          src = src.replace(old_decl, new_decl, 1).replace(old_lookup, new_lookup, 1)
+          open(p, "w", encoding="utf-8").write(src)
+          PYEOF
           meson setup /tmp/libportal/build /tmp/libportal \
             --prefix=/opt/deskflow-deps \
             -Ddocs=false -Dtests=false -Dportal-tests=false -Dintrospection=false -Dvapi=false

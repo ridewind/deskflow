@@ -278,8 +278,13 @@ bool PortalClipboard::readSelectionIntoCache(
     EiClipboard *cache, XdpSession *session, const char *const *mimeTypes, qint64 maxBytes
 )
 {
-  if (!cache || !session || !mimeTypes || !mimeTypes[0])
+  if (!cache || !session)
     return false;
+
+  if (!mimeTypes || !mimeTypes[0]) {
+    LOG_DEBUG("clipboard selection owner changed with empty/null mime types, ignoring");
+    return false;
+  }
 
   if (!pickSupportedMime(mimeTypes)) {
     LOG_DEBUG("clipboard no supported mime types: %s", formatMimeTypes(mimeTypes).constData());
