@@ -130,9 +130,9 @@ public:
     if (cb == 0 || m_pos >= m_fileSize)
       return S_FALSE;
 
-    const uint32_t toRead = static_cast<uint32_t>(
-        (std::min)<uint64_t>({static_cast<uint64_t>(cb), m_fileSize - m_pos, kMaxStreamReadChunk})
-    );
+    const uint64_t avail = m_fileSize - m_pos;
+    const uint64_t capped = (std::min)(static_cast<uint64_t>(cb), avail);
+    const uint32_t toRead = static_cast<uint32_t>((std::min)(capped, static_cast<uint64_t>(kMaxStreamReadChunk)));
     if (!ensureSocket())
       return STG_E_READFAULT;
 
@@ -219,7 +219,7 @@ public:
     uint64_t totalRead = 0;
     uint64_t totalWritten = 0;
     while (remaining > 0) {
-      const ULONG chunk = static_cast<ULONG>((std::min)<uint64_t>(remaining, buf.size()));
+      const ULONG chunk = static_cast<ULONG>((std::min)(remaining, static_cast<uint64_t>(buf.size())));
       ULONG r = 0;
       HRESULT hr = Read(buf.data(), chunk, &r);
       if (FAILED(hr))

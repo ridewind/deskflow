@@ -856,7 +856,7 @@ pub fn run_client(control_addr: &str) -> io::Result<()> {
                             hub_bg.set_remote_target(&host, port);
                             if let Some(ref w) = writer_clone {
                                 if let Ok(mut w2) = w.try_clone() {
-                                    let _ = w2.write_all(b"{"ok":true}\n");
+                                    let _ = w2.write_all(b"{\"ok\":true}\n");
                                     let _ = w2.flush();
                                 }
                             }
