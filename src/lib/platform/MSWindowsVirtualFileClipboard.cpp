@@ -1,0 +1,691 @@
+/*
+ * Deskflow -- mouse and keyboard sharing utility
+ * SPDX-License-Identifier: GPL-2.0-only WITH LicenseRef-OpenSSL-Exception
+ */
+
+#include <WinSock2.h>
+#include <WS2tcpip.h>
+
+#include "platform/MSWindowsVirtualFileClipboard.h"
+
+#include "base/Log.h"
+#include "platform/MSWindowsClipboard.h"
+
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QString>
+
+#include <ole2.h>
+#include <shlobj.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cstdint>
+#include <cstring>
+#include <vector>
+
+namespace deskflow {
+
+namespace {
+
+constexpr UINT kMsgApplyManifest = WM_APP + 101;
+constexpr uint16_t kLocalReadProxyPort = 24812;
+constexpr uint32_t kMaxStreamReadChunk = 1024 * 1024; // 1 MiB
+
+struct VirtualFileEntry
+{
+  uint32_t id = 0;
+  std::wstring relWinPath;
+  bool isDir = false;
+  uint64_t size = 0;
+  int64_t mtime = 0;
+};
+
+FILETIME unixSecondsToFileTime(int64_t unixSec)
+{
+  FILETIME ft{0, 0};
+  if (unixSec <= 0)
+    return ft;
+  const uint64_t ticks = (static_cast<uint64_t>(unixSec) + 11644473600ULL) * 10000000ULL;
+  ft.dwLowDateTime = static_cast<DWORD>(ticks & 0xFFFFFFFFULL);
+  ft.dwHighDateTime = static_cast<DWORD>(ticks >> 32);
+  return ft;
+}
+
+bool sendAll(SOCKET s, const char *buf, size_t len)
+{
+  size_t sent = 0;
+  while (sent < len) {
+    int n = ::send(s, buf + sent, static_cast<int>(len - sent), 0);
+    if (n <= 0)
+      return false;
+    sent += static_cast<size_t>(n);
+  }
+  return true;
+}
+
+bool recvAll(SOCKET s, char *buf, size_t len)
+{
+  size_t got = 0;
+  while (got < len) {
+    int n = ::recv(s, buf + got, static_cast<int>(len - got), 0);
+    if (n <= 0)
+      return false;
+    got += static_cast<size_t>(n);
+  }
+  return true;
+}
+
+class RemoteFileStream final : public IStream
+{
+public:
+  RemoteFileStream(uint64_t clipId, uint32_t fileId, uint64_t fileSize, uint64_t initialPos = 0)
+      : m_clipId(clipId),
+        m_fileId(fileId),
+        m_fileSize(fileSize),
+        m_pos(initialPos)
+  {
+  }
+
+  ~RemoteFileStream()
+  {
+    closeSocket();
+  }
+
+  // IUnknown
+  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **ppvObject) override
+  {
+    if (!ppvObject)
+      return E_POINTER;
+    if (riid == IID_IUnknown || riid == IID_ISequentialStream || riid == IID_IStream) {
+      *ppvObject = static_cast<IStream *>(this);
+      AddRef();
+      return S_OK;
+    }
+    *ppvObject = nullptr;
+    return E_NOINTERFACE;
+  }
+
+  ULONG STDMETHODCALLTYPE AddRef() override
+  {
+    return ++m_refCount;
+  }
+
+  ULONG STDMETHODCALLTYPE Release() override
+  {
+    const ULONG c = --m_refCount;
+    if (c == 0)
+      delete this;
+    return c;
+  }
+
+  // ISequentialStream
+  HRESULT STDMETHODCALLTYPE Read(void *pv, ULONG cb, ULONG *pcbRead) override
+  {
+    if (!pv)
+      return STG_E_INVALIDPOINTER;
+    if (pcbRead)
+      *pcbRead = 0;
+    if (cb == 0 || m_pos >= m_fileSize)
+      return S_FALSE;
+
+    const uint32_t toRead = static_cast<uint32_t>(
+        (std::min)<uint64_t>({static_cast<uint64_t>(cb), m_fileSize - m_pos, kMaxStreamReadChunk})
+    );
+    if (!ensureSocket())
+      return STG_E_READFAULT;
+
+    // Request: [clip_id: u64][file_id: u32][file_size: u64][offset: u64][len: u32]
+    char req[32];
+    std::memcpy(req + 0, &m_clipId, 8);
+    std::memcpy(req + 8, &m_fileId, 4);
+    std::memcpy(req + 12, &m_fileSize, 8);
+    std::memcpy(req + 20, &m_pos, 8);
+    std::memcpy(req + 28, &toRead, 4);
+
+    if (!sendAll(m_sock, req, sizeof(req))) {
+      closeSocket();
+      return STG_E_READFAULT;
+    }
+
+    char respHdr[5];
+    if (!recvAll(m_sock, respHdr, sizeof(respHdr))) {
+      closeSocket();
+      return STG_E_READFAULT;
+    }
+
+    const uint8_t status = static_cast<uint8_t>(respHdr[0]);
+    uint32_t nbytes = 0;
+    std::memcpy(&nbytes, respHdr + 1, 4);
+    if (status != 0 || nbytes > toRead) {
+      closeSocket();
+      return STG_E_READFAULT;
+    }
+
+    if (nbytes > 0 && !recvAll(m_sock, static_cast<char *>(pv), nbytes)) {
+      closeSocket();
+      return STG_E_READFAULT;
+    }
+
+    m_pos += nbytes;
+    if (pcbRead)
+      *pcbRead = nbytes;
+    return (nbytes == cb) ? S_OK : S_FALSE;
+  }
+
+  HRESULT STDMETHODCALLTYPE Write(const void *, ULONG, ULONG *) override
+  {
+    return STG_E_ACCESSDENIED;
+  }
+
+  // IStream
+  HRESULT STDMETHODCALLTYPE Seek(LARGE_INTEGER dlibMove, DWORD dwOrigin, ULARGE_INTEGER *plibNewPosition) override
+  {
+    int64_t base = 0;
+    switch (dwOrigin) {
+    case STREAM_SEEK_SET:
+      base = 0;
+      break;
+    case STREAM_SEEK_CUR:
+      base = static_cast<int64_t>(m_pos);
+      break;
+    case STREAM_SEEK_END:
+      base = static_cast<int64_t>(m_fileSize);
+      break;
+    default:
+      return STG_E_INVALIDFUNCTION;
+    }
+    const int64_t next = base + dlibMove.QuadPart;
+    if (next < 0)
+      return STG_E_INVALIDFUNCTION;
+    m_pos = static_cast<uint64_t>(next);
+    if (plibNewPosition)
+      plibNewPosition->QuadPart = m_pos;
+    return S_OK;
+  }
+
+  HRESULT STDMETHODCALLTYPE SetSize(ULARGE_INTEGER) override
+  {
+    return STG_E_ACCESSDENIED;
+  }
+
+  HRESULT STDMETHODCALLTYPE CopyTo(IStream *pstm, ULARGE_INTEGER cb, ULARGE_INTEGER *pcbRead, ULARGE_INTEGER *pcbWritten) override
+  {
+    if (!pstm)
+      return STG_E_INVALIDPOINTER;
+    std::vector<char> buf(65536);
+    uint64_t remaining = cb.QuadPart;
+    uint64_t totalRead = 0;
+    uint64_t totalWritten = 0;
+    while (remaining > 0) {
+      const ULONG chunk = static_cast<ULONG>((std::min)<uint64_t>(remaining, buf.size()));
+      ULONG r = 0;
+      HRESULT hr = Read(buf.data(), chunk, &r);
+      if (FAILED(hr))
+        return hr;
+      if (r == 0)
+        break;
+      totalRead += r;
+      ULONG w = 0;
+      hr = pstm->Write(buf.data(), r, &w);
+      if (FAILED(hr))
+        return hr;
+      totalWritten += w;
+      remaining -= r;
+    }
+    if (pcbRead)
+      pcbRead->QuadPart = totalRead;
+    if (pcbWritten)
+      pcbWritten->QuadPart = totalWritten;
+    return S_OK;
+  }
+
+  HRESULT STDMETHODCALLTYPE Commit(DWORD) override { return S_OK; }
+  HRESULT STDMETHODCALLTYPE Revert() override { return E_NOTIMPL; }
+  HRESULT STDMETHODCALLTYPE LockRegion(ULARGE_INTEGER, ULARGE_INTEGER, DWORD) override { return STG_E_INVALIDFUNCTION; }
+  HRESULT STDMETHODCALLTYPE UnlockRegion(ULARGE_INTEGER, ULARGE_INTEGER, DWORD) override { return STG_E_INVALIDFUNCTION; }
+
+  HRESULT STDMETHODCALLTYPE Stat(STATSTG *pstatstg, DWORD) override
+  {
+    if (!pstatstg)
+      return STG_E_INVALIDPOINTER;
+    std::memset(pstatstg, 0, sizeof(STATSTG));
+    pstatstg->type = STGTY_STREAM;
+    pstatstg->cbSize.QuadPart = m_fileSize;
+    pstatstg->grfMode = STGM_READ;
+    return S_OK;
+  }
+
+  HRESULT STDMETHODCALLTYPE Clone(IStream **ppstm) override
+  {
+    if (!ppstm)
+      return E_POINTER;
+    *ppstm = new RemoteFileStream(m_clipId, m_fileId, m_fileSize, m_pos);
+    return S_OK;
+  }
+
+private:
+  bool ensureSocket()
+  {
+    if (m_sock != INVALID_SOCKET)
+      return true;
+    SOCKET s = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (s == INVALID_SOCKET)
+      return false;
+    BOOL nodelay = TRUE;
+    ::setsockopt(s, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char *>(&nodelay), sizeof(nodelay));
+    DWORD timeoutMs = 30000;
+    ::setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char *>(&timeoutMs), sizeof(timeoutMs));
+    ::setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char *>(&timeoutMs), sizeof(timeoutMs));
+
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(kLocalReadProxyPort);
+    ::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+    if (::connect(s, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) != 0) {
+      ::closesocket(s);
+      return false;
+    }
+    m_sock = s;
+    return true;
+  }
+
+  void closeSocket()
+  {
+    if (m_sock != INVALID_SOCKET) {
+      ::closesocket(m_sock);
+      m_sock = INVALID_SOCKET;
+    }
+  }
+
+  std::atomic<ULONG> m_refCount{1};
+  uint64_t m_clipId = 0;
+  uint32_t m_fileId = 0;
+  uint64_t m_fileSize = 0;
+  uint64_t m_pos = 0;
+  SOCKET m_sock = INVALID_SOCKET;
+};
+
+class RemoteFormatEnum final : public IEnumFORMATETC
+{
+public:
+  explicit RemoteFormatEnum(std::vector<FORMATETC> formats, size_t index = 0)
+      : m_formats(std::move(formats)),
+        m_index(index)
+  {
+  }
+
+  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **ppvObject) override
+  {
+    if (!ppvObject)
+      return E_POINTER;
+    if (riid == IID_IUnknown || riid == IID_IEnumFORMATETC) {
+      *ppvObject = static_cast<IEnumFORMATETC *>(this);
+      AddRef();
+      return S_OK;
+    }
+    *ppvObject = nullptr;
+    return E_NOINTERFACE;
+  }
+
+  ULONG STDMETHODCALLTYPE AddRef() override { return ++m_refCount; }
+  ULONG STDMETHODCALLTYPE Release() override
+  {
+    const ULONG c = --m_refCount;
+    if (c == 0)
+      delete this;
+    return c;
+  }
+
+  HRESULT STDMETHODCALLTYPE Next(ULONG celt, FORMATETC *rgelt, ULONG *pceltFetched) override
+  {
+    if (!rgelt)
+      return E_POINTER;
+    ULONG fetched = 0;
+    while (fetched < celt && m_index < m_formats.size()) {
+      rgelt[fetched++] = m_formats[m_index++];
+    }
+    if (pceltFetched)
+      *pceltFetched = fetched;
+    return (fetched == celt) ? S_OK : S_FALSE;
+  }
+
+  HRESULT STDMETHODCALLTYPE Skip(ULONG celt) override
+  {
+    m_index = (std::min)(m_formats.size(), m_index + static_cast<size_t>(celt));
+    return (m_index < m_formats.size()) ? S_OK : S_FALSE;
+  }
+
+  HRESULT STDMETHODCALLTYPE Reset() override
+  {
+    m_index = 0;
+    return S_OK;
+  }
+
+  HRESULT STDMETHODCALLTYPE Clone(IEnumFORMATETC **ppenum) override
+  {
+    if (!ppenum)
+      return E_POINTER;
+    *ppenum = new RemoteFormatEnum(m_formats, m_index);
+    return S_OK;
+  }
+
+private:
+  std::atomic<ULONG> m_refCount{1};
+  std::vector<FORMATETC> m_formats;
+  size_t m_index = 0;
+};
+
+class RemoteFileDataObject final : public IDataObject
+{
+public:
+  RemoteFileDataObject(uint64_t clipId, std::vector<VirtualFileEntry> entries)
+      : m_clipId(clipId),
+        m_entries(std::move(entries)),
+        m_cfFileDescriptor(static_cast<CLIPFORMAT>(RegisterClipboardFormatW(CFSTR_FILEDESCRIPTORW))),
+        m_cfFileContents(static_cast<CLIPFORMAT>(RegisterClipboardFormatW(CFSTR_FILECONTENTS))),
+        m_cfPreferredDropEffect(static_cast<CLIPFORMAT>(RegisterClipboardFormatW(CFSTR_PREFERREDDROPEFFECT))),
+        m_cfDeskflowOwnership(static_cast<CLIPFORMAT>(RegisterClipboardFormatW(L"Deskflow Ownership")))
+  {
+    m_formats = {
+        FORMATETC{m_cfFileDescriptor, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL},
+        FORMATETC{m_cfFileContents, nullptr, DVASPECT_CONTENT, -1, TYMED_ISTREAM},
+        FORMATETC{m_cfPreferredDropEffect, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL},
+        FORMATETC{m_cfDeskflowOwnership, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL},
+    };
+  }
+
+  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **ppvObject) override
+  {
+    if (!ppvObject)
+      return E_POINTER;
+    if (riid == IID_IUnknown || riid == IID_IDataObject) {
+      *ppvObject = static_cast<IDataObject *>(this);
+      AddRef();
+      return S_OK;
+    }
+    *ppvObject = nullptr;
+    return E_NOINTERFACE;
+  }
+
+  ULONG STDMETHODCALLTYPE AddRef() override { return ++m_refCount; }
+  ULONG STDMETHODCALLTYPE Release() override
+  {
+    const ULONG c = --m_refCount;
+    if (c == 0)
+      delete this;
+    return c;
+  }
+
+  HRESULT STDMETHODCALLTYPE QueryGetData(FORMATETC *pformatetc) override
+  {
+    if (!pformatetc)
+      return E_INVALIDARG;
+    if (pformatetc->dwAspect != DVASPECT_CONTENT)
+      return DV_E_DVASPECT;
+
+    if (pformatetc->cfFormat == m_cfFileDescriptor && (pformatetc->tymed & TYMED_HGLOBAL))
+      return S_OK;
+    if (pformatetc->cfFormat == m_cfPreferredDropEffect && (pformatetc->tymed & TYMED_HGLOBAL))
+      return S_OK;
+    if (pformatetc->cfFormat == m_cfDeskflowOwnership && (pformatetc->tymed & TYMED_HGLOBAL))
+      return S_OK;
+    if (pformatetc->cfFormat == m_cfFileContents && (pformatetc->tymed & TYMED_ISTREAM)) {
+      if (pformatetc->lindex == -1 ||
+          (pformatetc->lindex >= 0 && static_cast<size_t>(pformatetc->lindex) < m_entries.size())) {
+        return S_OK;
+      }
+      return DV_E_LINDEX;
+    }
+    return DV_E_FORMATETC;
+  }
+
+  HRESULT STDMETHODCALLTYPE GetData(FORMATETC *pformatetcIn, STGMEDIUM *pmedium) override
+  {
+    if (!pformatetcIn || !pmedium)
+      return E_INVALIDARG;
+    std::memset(pmedium, 0, sizeof(STGMEDIUM));
+
+    if (pformatetcIn->cfFormat == m_cfFileDescriptor && (pformatetcIn->tymed & TYMED_HGLOBAL)) {
+      const size_t count = m_entries.size();
+      const size_t totalBytes = sizeof(UINT) + count * sizeof(FILEDESCRIPTORW);
+      HGLOBAL hMem = GlobalAlloc(GHND, totalBytes);
+      if (!hMem)
+        return E_OUTOFMEMORY;
+      auto *fgd = static_cast<FILEGROUPDESCRIPTORW *>(GlobalLock(hMem));
+      fgd->cItems = static_cast<UINT>(count);
+      for (size_t i = 0; i < count; ++i) {
+        const auto &e = m_entries[i];
+        FILEDESCRIPTORW &fd = fgd->fgd[i];
+        fd.dwFlags = FD_ATTRIBUTES | FD_FILESIZE | FD_WRITESTIME | FD_PROGRESSUI;
+        fd.dwFileAttributes = e.isDir ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_NORMAL;
+        fd.nFileSizeHigh = static_cast<DWORD>(e.size >> 32);
+        fd.nFileSizeLow = static_cast<DWORD>(e.size & 0xFFFFFFFFULL);
+        fd.ftLastWriteTime = unixSecondsToFileTime(e.mtime);
+        const size_t copyLen = (std::min)(e.relWinPath.size(), static_cast<size_t>(MAX_PATH - 1));
+        std::wmemcpy(fd.cFileName, e.relWinPath.c_str(), copyLen);
+        fd.cFileName[copyLen] = L'\0';
+      }
+      GlobalUnlock(hMem);
+      pmedium->tymed = TYMED_HGLOBAL;
+      pmedium->hGlobal = hMem;
+      pmedium->pUnkForRelease = nullptr;
+      return S_OK;
+    }
+
+    if (pformatetcIn->cfFormat == m_cfFileContents && (pformatetcIn->tymed & TYMED_ISTREAM)) {
+      const LONG idx = pformatetcIn->lindex;
+      if (idx < 0 || static_cast<size_t>(idx) >= m_entries.size())
+        return DV_E_LINDEX;
+      const auto &e = m_entries[static_cast<size_t>(idx)];
+      pmedium->tymed = TYMED_ISTREAM;
+      pmedium->pstm = new RemoteFileStream(m_clipId, e.id, e.size);
+      pmedium->pUnkForRelease = nullptr;
+      return S_OK;
+    }
+
+    if (pformatetcIn->cfFormat == m_cfPreferredDropEffect && (pformatetcIn->tymed & TYMED_HGLOBAL)) {
+      HGLOBAL hMem = GlobalAlloc(GHND, sizeof(DWORD));
+      if (!hMem)
+        return E_OUTOFMEMORY;
+      *static_cast<DWORD *>(GlobalLock(hMem)) = DROPEFFECT_COPY;
+      GlobalUnlock(hMem);
+      pmedium->tymed = TYMED_HGLOBAL;
+      pmedium->hGlobal = hMem;
+      pmedium->pUnkForRelease = nullptr;
+      return S_OK;
+    }
+
+    if (pformatetcIn->cfFormat == m_cfDeskflowOwnership && (pformatetcIn->tymed & TYMED_HGLOBAL)) {
+      HGLOBAL hMem = GlobalAlloc(GHND, 1);
+      if (!hMem)
+        return E_OUTOFMEMORY;
+      pmedium->tymed = TYMED_HGLOBAL;
+      pmedium->hGlobal = hMem;
+      pmedium->pUnkForRelease = nullptr;
+      return S_OK;
+    }
+
+    return DV_E_FORMATETC;
+  }
+
+  HRESULT STDMETHODCALLTYPE GetDataHere(FORMATETC *, STGMEDIUM *) override { return E_NOTIMPL; }
+  HRESULT STDMETHODCALLTYPE GetCanonicalFormatEtc(FORMATETC *, FORMATETC *pformatetcOut) override
+  {
+    if (pformatetcOut)
+      pformatetcOut->ptd = nullptr;
+    return E_NOTIMPL;
+  }
+  HRESULT STDMETHODCALLTYPE SetData(FORMATETC *, STGMEDIUM *, BOOL) override { return E_NOTIMPL; }
+
+  HRESULT STDMETHODCALLTYPE EnumFormatEtc(DWORD dwDirection, IEnumFORMATETC **ppenumFormatEtc) override
+  {
+    if (!ppenumFormatEtc)
+      return E_POINTER;
+    if (dwDirection == DATADIR_GET) {
+      *ppenumFormatEtc = new RemoteFormatEnum(m_formats);
+      return S_OK;
+    }
+    *ppenumFormatEtc = nullptr;
+    return E_NOTIMPL;
+  }
+
+  HRESULT STDMETHODCALLTYPE DAdvise(FORMATETC *, DWORD, IAdviseSink *, DWORD *) override { return OLE_E_ADVISENOTSUPPORTED; }
+  HRESULT STDMETHODCALLTYPE DUnadvise(DWORD) override { return OLE_E_ADVISENOTSUPPORTED; }
+  HRESULT STDMETHODCALLTYPE EnumDAdvise(IEnumSTATDATA **) override { return OLE_E_ADVISENOTSUPPORTED; }
+
+private:
+  std::atomic<ULONG> m_refCount{1};
+  uint64_t m_clipId = 0;
+  std::vector<VirtualFileEntry> m_entries;
+  CLIPFORMAT m_cfFileDescriptor = 0;
+  CLIPFORMAT m_cfFileContents = 0;
+  CLIPFORMAT m_cfPreferredDropEffect = 0;
+  CLIPFORMAT m_cfDeskflowOwnership = 0;
+  std::vector<FORMATETC> m_formats;
+};
+
+} // namespace
+
+MSWindowsVirtualFileClipboard &MSWindowsVirtualFileClipboard::instance()
+{
+  static MSWindowsVirtualFileClipboard s_inst;
+  return s_inst;
+}
+
+MSWindowsVirtualFileClipboard::~MSWindowsVirtualFileClipboard()
+{
+  if (m_hwnd) {
+    PostMessageW(m_hwnd, WM_QUIT, 0, 0);
+  }
+  if (m_staThread.joinable()) {
+    m_staThread.join();
+  }
+}
+
+void MSWindowsVirtualFileClipboard::ensureThreadStarted()
+{
+  bool expected = false;
+  if (!m_started.compare_exchange_strong(expected, true))
+    return;
+
+  m_staThread = std::thread(&MSWindowsVirtualFileClipboard::staThreadMain, this);
+  // Wait briefly until the hidden message window is created
+  for (int i = 0; i < 50 && !m_hwnd; ++i) {
+    Sleep(5);
+  }
+}
+
+void MSWindowsVirtualFileClipboard::setRemoteManifest(const std::string &manifestJson)
+{
+  if (manifestJson.empty())
+    return;
+  ensureThreadStarted();
+  {
+    std::scoped_lock lock{m_mutex};
+    m_pendingJson = manifestJson;
+  }
+  if (m_hwnd) {
+    PostMessageW(m_hwnd, kMsgApplyManifest, 0, 0);
+  }
+}
+
+LRESULT CALLBACK MSWindowsVirtualFileClipboard::wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
+{
+  if (msg == kMsgApplyManifest) {
+    auto *self = reinterpret_cast<MSWindowsVirtualFileClipboard *>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    if (self)
+      self->applyPendingManifestOnSta();
+    return 0;
+  }
+  return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+void MSWindowsVirtualFileClipboard::staThreadMain()
+{
+  HRESULT hr = OleInitialize(nullptr);
+  if (FAILED(hr)) {
+    LOG_WARN("virtual file clipboard: OleInitialize failed hr=0x%lx", static_cast<unsigned long>(hr));
+    return;
+  }
+
+  WNDCLASSW wc{};
+  wc.lpfnWndProc = &MSWindowsVirtualFileClipboard::wndProc;
+  wc.hInstance = GetModuleHandleW(nullptr);
+  wc.lpszClassName = L"DeskflowVirtualFileClipboardMsgWnd";
+  RegisterClassW(&wc);
+
+  HWND hwnd = CreateWindowExW(
+      0, wc.lpszClassName, L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, wc.hInstance, nullptr
+  );
+  if (hwnd) {
+    SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
+    m_hwnd = hwnd;
+  }
+
+  MSG msg;
+  while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+    TranslateMessage(&msg);
+    DispatchMessageW(&msg);
+  }
+
+  OleSetClipboard(nullptr);
+  if (m_hwnd) {
+    DestroyWindow(m_hwnd);
+    m_hwnd = nullptr;
+  }
+  OleUninitialize();
+}
+
+void MSWindowsVirtualFileClipboard::applyPendingManifestOnSta()
+{
+  std::string json;
+  {
+    std::scoped_lock lock{m_mutex};
+    json = std::move(m_pendingJson);
+    m_pendingJson.clear();
+  }
+  if (json.empty())
+    return;
+
+  const QJsonDocument doc = QJsonDocument::fromJson(QByteArray::fromStdString(json));
+  if (!doc.isObject())
+    return;
+  const QJsonObject root = doc.object();
+  const uint64_t clipId = static_cast<uint64_t>(root.value("clip_id").toDouble(0));
+  const QJsonArray arr = root.value("entries").toArray();
+  if (clipId == 0 || arr.isEmpty())
+    return;
+
+  std::vector<VirtualFileEntry> entries;
+  entries.reserve(static_cast<size_t>(arr.size()));
+  for (const QJsonValue &v : arr) {
+    if (!v.isObject())
+      continue;
+    const QJsonObject o = v.toObject();
+    VirtualFileEntry e;
+    e.id = static_cast<uint32_t>(o.value("id").toInt(0));
+    QString rel = o.value("rel").toString();
+    rel.replace('/', '\\');
+    e.relWinPath = rel.toStdWString();
+    e.isDir = o.value("is_dir").toBool(false);
+    e.size = static_cast<uint64_t>(o.value("size").toDouble(0));
+    e.mtime = static_cast<int64_t>(o.value("mtime").toDouble(0));
+    if (!e.relWinPath.empty())
+      entries.push_back(std::move(e));
+  }
+  if (entries.empty())
+    return;
+
+  auto *dataObj = new RemoteFileDataObject(clipId, std::move(entries));
+  HRESULT hr = OleSetClipboard(dataObj);
+  dataObj->Release();
+  if (SUCCEEDED(hr)) {
+    LOG_INFO("virtual file clipboard set on Windows (clip_id=%llu)", static_cast<unsigned long long>(clipId));
+  } else {
+    LOG_WARN("OleSetClipboard failed for virtual files: hr=0x%lx", static_cast<unsigned long>(hr));
+  }
+}
+
+} // namespace deskflow

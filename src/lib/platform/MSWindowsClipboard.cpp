@@ -13,6 +13,15 @@
 #include "platform/MSWindowsClipboardFacade.h"
 #include "platform/MSWindowsClipboardHTMLConverter.h"
 #include "platform/MSWindowsClipboardUTF16Converter.h"
+#include "deskflow/WindowSidecarClient.h"
+#include "platform/MSWindowsVirtualFileClipboard.h"
+
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QString>
+
+#include <shellapi.h>
 
 //
 // MSWindowsClipboard
@@ -89,6 +98,11 @@ void MSWindowsClipboard::add(Format format, const std::string &data)
     LOG_DEBUG("not adding 0 bytes to clipboard format: %d", format);
     return;
   }
+  if (format == Format::FileList) {
+    // Defer OleSetClipboard until after CloseClipboard() releases the Win32 clipboard lock
+    m_pendingRemoteFileList = data;
+    return;
+  }
   bool isSucceeded = false;
   // convert data to win32 form
   for (ConverterList::const_iterator index = m_converters.begin(); index != m_converters.end(); ++index) {
@@ -144,6 +158,11 @@ void MSWindowsClipboard::close() const
 {
   LOG_DEBUG("close clipboard");
   CloseClipboard();
+  if (!m_pendingRemoteFileList.empty()) {
+    std::string manifest = std::move(m_pendingRemoteFileList);
+    m_pendingRemoteFileList.clear();
+    deskflow::MSWindowsVirtualFileClipboard::instance().setRemoteManifest(manifest);
+  }
 }
 
 IClipboard::Time MSWindowsClipboard::getTime() const
@@ -154,6 +173,9 @@ IClipboard::Time MSWindowsClipboard::getTime() const
 
 bool MSWindowsClipboard::has(Format format) const
 {
+  if (format == Format::FileList) {
+    return (IsClipboardFormatAvailable(CF_HDROP) != 0) && !isOwnedByDeskflow();
+  }
   for (ConverterList::const_iterator index = m_converters.begin(); index != m_converters.end(); ++index) {
     IMSWindowsClipboardConverter *converter = *index;
     if (converter->getFormat() == format) {
@@ -167,6 +189,43 @@ bool MSWindowsClipboard::has(Format format) const
 
 std::string MSWindowsClipboard::get(Format format) const
 {
+  if (format == Format::FileList) {
+    HANDLE hDrop = GetClipboardData(CF_HDROP);
+    if (!hDrop)
+      return {};
+    const UINT count = DragQueryFileW(static_cast<HDROP>(hDrop), 0xFFFFFFFFu, nullptr, 0);
+    if (count == 0)
+      return {};
+    QJsonArray paths;
+    for (UINT i = 0; i < count; ++i) {
+      const UINT len = DragQueryFileW(static_cast<HDROP>(hDrop), i, nullptr, 0);
+      if (len == 0)
+        continue;
+      std::wstring buf(len + 1, L'\0');
+      DragQueryFileW(static_cast<HDROP>(hDrop), i, buf.data(), len + 1);
+      paths.append(QString::fromWCharArray(buf.c_str(), static_cast<qsizetype>(len)));
+    }
+    if (paths.isEmpty())
+      return {};
+
+    QJsonObject req;
+    req.insert("cmd", "clip_export_files");
+    req.insert("paths", paths);
+    const std::string reqLine = QJsonDocument(req).toJson(QJsonDocument::Compact).toStdString();
+    std::string reply;
+    if (!deskflow::WindowSidecarClient::sendCommandAndReadReply(24810, reqLine, reply, 3000)) {
+      LOG_WARN("failed to export Windows clipboard files via sidecar");
+      return {};
+    }
+    const QJsonDocument respDoc = QJsonDocument::fromJson(QByteArray::fromStdString(reply));
+    if (!respDoc.isObject() || !respDoc.object().value("ok").toBool(false))
+      return {};
+    const QJsonObject manifestObj = respDoc.object().value("manifest").toObject();
+    if (manifestObj.isEmpty())
+      return {};
+    return QJsonDocument(manifestObj).toJson(QJsonDocument::Compact).toStdString();
+  }
+
   // find the converter for the first clipboard format we can handle
   IMSWindowsClipboardConverter *converter = nullptr;
   for (ConverterList::const_iterator index = m_converters.begin(); index != m_converters.end(); ++index) {

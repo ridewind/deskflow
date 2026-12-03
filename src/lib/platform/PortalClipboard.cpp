@@ -7,7 +7,16 @@
 #include "platform/PortalClipboard.h"
 
 #include "base/Log.h"
+#include "deskflow/WindowSidecarClient.h"
 #include "platform/EiClipboard.h"
+
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QStringList>
+#include <QUrl>
+
+#include <mutex>
 
 #include <cstring>
 #include <poll.h>
@@ -29,6 +38,55 @@ namespace deskflow {
 static constexpr int kBmpSignatureSize = 2;
 static constexpr quint32 kBmpFileHeaderSize = 14;
 static constexpr quint32 kMinDibHeaderSize = 12;
+
+namespace {
+std::mutex s_mountedPathsMutex;
+QStringList s_mountedFusePaths;
+
+QByteArray formatFusePathsForMime(const QStringList &paths, const char *mime)
+{
+  if (paths.isEmpty() || !mime)
+    return {};
+  QByteArrayList uris;
+  uris.reserve(paths.size());
+  for (const QString &path : paths) {
+    uris.append(QUrl::fromLocalFile(path).toEncoded());
+  }
+  if (g_strcmp0(mime, "x-special/gnome-copied-files") == 0) {
+    return QByteArrayLiteral("copy
+") + uris.join('
+');
+  }
+  return uris.join("
+") + "
+";
+}
+
+QStringList parseLocalFilePathsFromMime(const QByteArray &bytes)
+{
+  QStringList out;
+  const QList<QByteArray> lines = bytes.split('
+');
+  for (QByteArray line : lines) {
+    line = line.trimmed();
+    if (line.isEmpty() || line.startsWith('#'))
+      continue;
+    if (line == "copy" || line == "cut")
+      continue;
+    if (!line.startsWith("file://"))
+      continue;
+    const QString local = QUrl::fromEncoded(line).toLocalFile();
+    if (local.isEmpty())
+      continue;
+    // Ignore our own FUSE mountpoint to prevent feedback loops
+    if (local.startsWith(QStringLiteral("/tmp/deskflow-clip-")))
+      continue;
+    if (!out.contains(local))
+      out.append(local);
+  }
+  return out;
+}
+} // namespace
 
 QByteArray PortalClipboard::formatMimeTypes(const char *const *mimeTypes)
 {
@@ -104,6 +162,31 @@ QByteArray PortalClipboard::encodeFormat(IClipboard::Format format, const QByteA
 {
   if (data.isEmpty())
     return {};
+
+  if (format == IClipboard::Format::FileList) {
+    const QStringList paths = parseLocalFilePathsFromMime(bytes);
+    if (paths.isEmpty())
+      return {};
+    QJsonArray arr;
+    for (const QString &p : paths)
+      arr.append(p);
+    QJsonObject req;
+    req.insert("cmd", "clip_export_files");
+    req.insert("paths", arr);
+    const std::string reqLine = QJsonDocument(req).toJson(QJsonDocument::Compact).toStdString();
+    std::string reply;
+    if (!WindowSidecarClient::sendCommandAndReadReply(24811, reqLine, reply, 3000)) {
+      LOG_WARN("clipboard failed to export Ubuntu files via sidecar");
+      return {};
+    }
+    const QJsonDocument respDoc = QJsonDocument::fromJson(QByteArray::fromStdString(reply));
+    if (!respDoc.isObject() || !respDoc.object().value("ok").toBool(false))
+      return {};
+    const QJsonObject manifestObj = respDoc.object().value("manifest").toObject();
+    if (manifestObj.isEmpty())
+      return {};
+    return QJsonDocument(manifestObj).toJson(QJsonDocument::Compact);
+  }
 
   if (format == IClipboard::Format::Bitmap) {
     const auto bmpFile = dibToBmp(data);
@@ -193,8 +276,43 @@ void PortalClipboard::claimOwnership(EiClipboard *cache, XdpSession *session)
     return;
 
   cache->open(0);
+  bool hasMountedFiles = false;
+  if (cache->has(IClipboard::Format::FileList)) {
+    const std::string manifestStr = cache->get(IClipboard::Format::FileList);
+    const QJsonDocument mdoc = QJsonDocument::fromJson(QByteArray::fromStdString(manifestStr));
+    if (mdoc.isObject()) {
+      QJsonObject req;
+      req.insert("cmd", "clip_mount_remote");
+      req.insert("manifest", mdoc.object());
+      const std::string reqLine = QJsonDocument(req).toJson(QJsonDocument::Compact).toStdString();
+      std::string reply;
+      if (WindowSidecarClient::sendCommandAndReadReply(24811, reqLine, reply, 3000)) {
+        const QJsonDocument respDoc = QJsonDocument::fromJson(QByteArray::fromStdString(reply));
+        if (respDoc.isObject() && respDoc.object().value("ok").toBool(false)) {
+          QStringList mounted;
+          for (const QJsonValue &v : respDoc.object().value("paths").toArray()) {
+            const QString s = v.toString();
+            if (!s.isEmpty())
+              mounted.append(s);
+          }
+          if (!mounted.isEmpty()) {
+            std::scoped_lock lock{s_mountedPathsMutex};
+            s_mountedFusePaths = mounted;
+            hasMountedFiles = true;
+          }
+        }
+      } else {
+        LOG_WARN("clipboard failed to mount remote files via Ubuntu sidecar FUSE");
+      }
+    }
+  }
   QVarLengthArray<const char *, std::size(kSupportedMimes) + 1> mimeTypes;
   for (const auto &entry : kSupportedMimes) {
+    if (entry.format == IClipboard::Format::FileList) {
+      if (hasMountedFiles)
+        mimeTypes.append(entry.mime);
+      continue;
+    }
     if (cache->has(entry.format))
       mimeTypes.append(entry.mime);
   }
@@ -228,7 +346,17 @@ void PortalClipboard::serveSelectionTransfer(EiClipboard *cache, XdpSession *ses
     raw = QByteArray::fromStdString(cache->get(requested->format));
   cache->close();
 
-  const auto data = encodeFormat(requested->format, raw);
+  QByteArray data;
+  if (requested->format == IClipboard::Format::FileList) {
+    QStringList paths;
+    {
+      std::scoped_lock lock{s_mountedPathsMutex};
+      paths = s_mountedFusePaths;
+    }
+    data = formatFusePathsForMime(paths, mime);
+  } else {
+    data = encodeFormat(requested->format, raw);
+  }
   if (data.isEmpty()) {
     LOG_DEBUG("clipboard has no data for mime: %s", mime);
     xdp_session_selection_write_done(session, serial, false);

@@ -1,3 +1,4 @@
+mod file_hub;
 mod protocol;
 
 #[cfg(windows)]
@@ -5,6 +6,8 @@ mod capture_win;
 #[cfg(windows)]
 mod server;
 
+#[cfg(target_os = "linux")]
+mod clip_fuse;
 #[cfg(target_os = "linux")]
 mod client;
 

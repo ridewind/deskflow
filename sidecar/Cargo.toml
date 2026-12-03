@@ -23,6 +23,8 @@ windows = { version = "0.58", features = [
 ] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+fuser = { version = "0.15", default-features = false }
+libc = "0.2"
 softbuffer = "0.4"
 winit = "0.30"
 

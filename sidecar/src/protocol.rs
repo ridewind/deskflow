@@ -30,6 +30,9 @@ pub enum ServerControlRequest {
         #[serde(rename = "transferId")]
         transfer_id: u32,
     },
+    ClipExportFiles {
+        paths: Vec<String>,
+    },
 }
 
 #[derive(Debug, Serialize)]
@@ -64,6 +67,21 @@ pub enum ClientControlRequest {
         transfer_id: u32,
     },
     RestoreAll,
+    FileHubConnect {
+        host: String,
+        #[serde(default = "default_file_hub_port")]
+        port: u16,
+    },
+    ClipExportFiles {
+        paths: Vec<String>,
+    },
+    ClipMountRemote {
+        manifest: crate::file_hub::ClipManifest,
+    },
+}
+
+fn default_file_hub_port() -> u16 {
+    crate::file_hub::DEFAULT_FILE_HUB_PORT
 }
 
 #[derive(Debug, Serialize, Clone)]

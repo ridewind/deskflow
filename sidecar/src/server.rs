@@ -1,4 +1,5 @@
 use crate::capture_win::{CaptureError, CaptureStatus, WindowCapturer};
+use crate::file_hub::{FileHub, DEFAULT_FILE_HUB_BIND, DEFAULT_LOCAL_READ_PROXY_ADDR};
 use crate::protocol::{
     write_frame, DirtyTile, ServerControlRequest, ServerControlResponse, FRAME_FLAG_CLOSED,
     FRAME_FLAG_KEYFRAME, FRAME_FLAG_MAXIMIZED, FRAME_FLAG_MINIMIZED, TILE_SIZE,
@@ -26,6 +27,9 @@ type SessionMap = Arc<Mutex<HashMap<u32, StreamSession>>>;
 
 pub fn run_server(control_addr: &str, stream_addr: &str) -> io::Result<()> {
     let sessions: SessionMap = Arc::new(Mutex::new(HashMap::new()));
+    let file_hub = FileHub::new();
+    file_hub.start_listener(DEFAULT_FILE_HUB_BIND);
+    file_hub.start_local_read_proxy(DEFAULT_LOCAL_READ_PROXY_ADDR);
     let stream_listener = TcpListener::bind(stream_addr)?;
     let stream_port = stream_listener.local_addr()?.port();
     eprintln!("[sidecar-server] stream listener bound on {stream_addr} (port {stream_port})");
@@ -54,8 +58,9 @@ pub fn run_server(control_addr: &str, stream_addr: &str) -> io::Result<()> {
         match incoming {
             Ok(stream) => {
                 let map = Arc::clone(&sessions);
+                let hub = Arc::clone(&file_hub);
                 thread::spawn(move || {
-                    if let Err(e) = handle_control_client(stream, map, stream_port) {
+                    if let Err(e) = handle_control_client(stream, map, hub, stream_port) {
                         eprintln!("[sidecar-server] control client ended: {e}");
                     }
                 });
@@ -70,6 +75,7 @@ pub fn run_server(control_addr: &str, stream_addr: &str) -> io::Result<()> {
 fn handle_control_client(
     stream: TcpStream,
     sessions: SessionMap,
+    file_hub: Arc<FileHub>,
     stream_port: u16,
 ) -> io::Result<()> {
     let _ = stream.set_nodelay(true);
@@ -131,6 +137,23 @@ fn handle_control_client(
                     stream_port: None,
                     error: None,
                 }
+            }
+            Ok(ServerControlRequest::ClipExportFiles { paths }) => {
+                let manifest = file_hub.export_local_paths(&paths, "windows");
+                eprintln!(
+                    "[sidecar-server] clip_export_files clip_id={} entries={}",
+                    manifest.clip_id,
+                    manifest.entries.len()
+                );
+                let mut out = serde_json::json!({
+                    "ok": true,
+                    "manifest": manifest
+                })
+                .to_string();
+                out.push('\n');
+                writer.write_all(out.as_bytes())?;
+                writer.flush()?;
+                continue;
             }
             Err(e) => ServerControlResponse {
                 ok: false,

@@ -75,6 +75,7 @@ private:
   static UINT s_ownershipFormat;
   IMSWindowsClipboardFacade *m_facade;
   bool m_deleteFacade;
+  mutable std::string m_pendingRemoteFileList;
 };
 
 //! Clipboard format converter interface

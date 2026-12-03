@@ -174,7 +174,21 @@ void Client::handshakeComplete()
   m_ready = true;
   m_computer->enable();
 #if !defined(_WIN32) && !defined(__APPLE__)
-  std::thread([]() { deskflow::WindowSidecarClient::ensureSidecarRunning(false, 24811); }).detach();
+  std::string serverHost = m_serverAddress.getAddress() != nullptr
+      ? ARCH->addrToString(m_serverAddress.getAddress())
+      : m_serverAddress.getHostname();
+  std::thread([serverHost = std::move(serverHost)]() {
+    if (deskflow::WindowSidecarClient::ensureSidecarRunning(false, 24811) && !serverHost.empty()) {
+      QJsonObject req;
+      req.insert("cmd", "file_hub_connect");
+      req.insert("host", QString::fromStdString(serverHost));
+      req.insert("port", 24821);
+      std::string reply;
+      deskflow::WindowSidecarClient::sendCommandAndReadReply(
+          24811, QJsonDocument(req).toJson(QJsonDocument::Compact).toStdString(), reply, 500
+      );
+    }
+  }).detach();
 #endif
   if (m_relativeMouseMoves && !m_hasRelativeRestorePosition) {
     saveRelativeRestorePosition();

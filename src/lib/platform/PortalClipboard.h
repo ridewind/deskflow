@@ -27,6 +27,8 @@ public:
 
   // Listed in preference order: richer formats first.
   static constexpr SupportedMime kSupportedMimes[] = {
+      {"x-special/gnome-copied-files", IClipboard::Format::FileList},
+      {"text/uri-list", IClipboard::Format::FileList},
       {"image/png", IClipboard::Format::Bitmap},
       {"text/plain;charset=utf-8", IClipboard::Format::Text},
       {"text/plain", IClipboard::Format::Text},

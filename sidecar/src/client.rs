@@ -1,3 +1,5 @@
+use crate::clip_fuse::FuseClipManager;
+use crate::file_hub::FileHub;
 use crate::protocol::{
     read_frame, ClientControlRequest, ClientInputEvent, FRAME_FLAG_CLOSED, FRAME_FLAG_MAXIMIZED,
     FRAME_FLAG_MINIMIZED,
@@ -792,6 +794,9 @@ pub fn run_client(control_addr: &str) -> io::Result<()> {
         };
         eprintln!("[sidecar-client] control listener bound on {addr_owned}");
 
+        let file_hub = FileHub::new();
+        let fuse_mgr = Arc::new(Mutex::new(FuseClipManager::new(Arc::clone(&file_hub))));
+
         for incoming in listener.incoming() {
             let Ok(stream) = incoming else {
                 continue;
@@ -799,6 +804,8 @@ pub fn run_client(control_addr: &str) -> io::Result<()> {
             let _ = stream.set_nodelay(true);
             let writer_slot = Arc::clone(&ipc_writer_bg);
             let proxy_bg = proxy.clone();
+            let hub_bg = Arc::clone(&file_hub);
+            let fuse_bg = Arc::clone(&fuse_mgr);
 
             thread::spawn(move || {
                 let writer_clone = stream.try_clone().ok();
@@ -844,6 +851,65 @@ pub fn run_client(control_addr: &str) -> io::Result<()> {
                         Ok(ClientControlRequest::RestoreAll) => {
                             eprintln!("[sidecar-client] received restore_all command");
                             let _ = proxy_bg.send_event(UserEvent::RestoreAll);
+                        }
+                        Ok(ClientControlRequest::FileHubConnect { host, port }) => {
+                            hub_bg.set_remote_target(&host, port);
+                            if let Some(ref w) = writer_clone {
+                                if let Ok(mut w2) = w.try_clone() {
+                                    let _ = w2.write_all(b"{"ok":true}\n");
+                                    let _ = w2.flush();
+                                }
+                            }
+                        }
+                        Ok(ClientControlRequest::ClipExportFiles { paths }) => {
+                            let manifest = hub_bg.export_local_paths(&paths, "linux");
+                            eprintln!(
+                                "[sidecar-client] clip_export_files clip_id={} entries={}",
+                                manifest.clip_id,
+                                manifest.entries.len()
+                            );
+                            if let Some(ref w) = writer_clone {
+                                if let Ok(mut w2) = w.try_clone() {
+                                    let mut out = serde_json::json!({
+                                        "ok": true,
+                                        "manifest": manifest
+                                    })
+                                    .to_string();
+                                    out.push('\n');
+                                    let _ = w2.write_all(out.as_bytes());
+                                    let _ = w2.flush();
+                                }
+                            }
+                        }
+                        Ok(ClientControlRequest::ClipMountRemote { manifest }) => {
+                            let resp_json = match fuse_bg.lock().unwrap().mount_remote_manifest(&manifest) {
+                                Ok(paths) => {
+                                    eprintln!(
+                                        "[sidecar-client] clip_mount_remote clip_id={} mounted {} top-level items",
+                                        manifest.clip_id,
+                                        paths.len()
+                                    );
+                                    serde_json::json!({
+                                        "ok": true,
+                                        "paths": paths
+                                    })
+                                }
+                                Err(e) => {
+                                    eprintln!("[sidecar-client] clip_mount_remote failed: {e}");
+                                    serde_json::json!({
+                                        "ok": false,
+                                        "error": e
+                                    })
+                                }
+                            };
+                            if let Some(ref w) = writer_clone {
+                                if let Ok(mut w2) = w.try_clone() {
+                                    let mut out = resp_json.to_string();
+                                    out.push('\n');
+                                    let _ = w2.write_all(out.as_bytes());
+                                    let _ = w2.flush();
+                                }
+                            }
                         }
                         Err(e) => {
                             eprintln!("[sidecar-client] invalid control json: {e}");
