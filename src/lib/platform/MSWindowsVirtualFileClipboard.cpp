@@ -678,13 +678,25 @@ void MSWindowsVirtualFileClipboard::applyPendingManifestOnSta()
   if (entries.empty())
     return;
 
+  const size_t entryCount = entries.size();
   auto *dataObj = new RemoteFileDataObject(clipId, std::move(entries));
-  HRESULT hr = OleSetClipboard(dataObj);
+  HRESULT hr = E_FAIL;
+  for (int attempt = 0; attempt < 15; ++attempt) {
+    hr = OleSetClipboard(dataObj);
+    if (SUCCEEDED(hr))
+      break;
+    if (hr != CLIPBRD_E_CANT_OPEN)
+      break;
+    Sleep(20);
+  }
   dataObj->Release();
   if (SUCCEEDED(hr)) {
-    LOG_INFO("virtual file clipboard set on Windows (clip_id=%llu)", static_cast<unsigned long long>(clipId));
+    LOG_INFO(
+        "virtual file clipboard set on Windows (clip_id=%llu, entries=%zu)",
+        static_cast<unsigned long long>(clipId), entryCount
+    );
   } else {
-    LOG_WARN("OleSetClipboard failed for virtual files: hr=0x%lx", static_cast<unsigned long>(hr));
+    LOG_WARN("OleSetClipboard failed for virtual files after retries: hr=0x%lx", static_cast<unsigned long>(hr));
   }
 }
 

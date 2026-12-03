@@ -214,16 +214,26 @@ std::string MSWindowsClipboard::get(Format format) const
     const std::string reqLine = QJsonDocument(req).toJson(QJsonDocument::Compact).toStdString();
     std::string reply;
     if (!deskflow::WindowSidecarClient::sendCommandAndReadReply(24810, reqLine, reply, 3000)) {
-      LOG_WARN("failed to export Windows clipboard files via sidecar");
-      return {};
+      deskflow::WindowSidecarClient::ensureSidecarRunning(true, 24810);
+      if (!deskflow::WindowSidecarClient::sendCommandAndReadReply(24810, reqLine, reply, 3000)) {
+        LOG_WARN("failed to export Windows clipboard files via sidecar on 127.0.0.1:24810");
+        return {};
+      }
     }
     const QJsonDocument respDoc = QJsonDocument::fromJson(QByteArray::fromStdString(reply));
-    if (!respDoc.isObject() || !respDoc.object().value("ok").toBool(false))
+    if (!respDoc.isObject() || !respDoc.object().value("ok").toBool(false)) {
+      LOG_WARN("windows sidecar clip_export_files failed: %s", reply.c_str());
       return {};
+    }
     const QJsonObject manifestObj = respDoc.object().value("manifest").toObject();
     if (manifestObj.isEmpty())
       return {};
-    return QJsonDocument(manifestObj).toJson(QJsonDocument::Compact).toStdString();
+    std::string manifestJson = QJsonDocument(manifestObj).toJson(QJsonDocument::Compact).toStdString();
+    LOG_INFO(
+        "exported %lld Windows clipboard file(s) via sidecar (manifest %zu bytes)",
+        static_cast<long long>(paths.size()), manifestJson.size()
+    );
+    return manifestJson;
   }
 
   // find the converter for the first clipboard format we can handle

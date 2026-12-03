@@ -281,7 +281,11 @@ void PortalClipboard::claimOwnership(EiClipboard *cache, XdpSession *session)
       req.insert("manifest", mdoc.object());
       const std::string reqLine = QJsonDocument(req).toJson(QJsonDocument::Compact).toStdString();
       std::string reply;
-      if (WindowSidecarClient::sendCommandAndReadReply(24811, reqLine, reply, 3000)) {
+      if (!WindowSidecarClient::sendCommandAndReadReply(24811, reqLine, reply, 3000)) {
+        WindowSidecarClient::ensureSidecarRunning(false, 24811);
+        WindowSidecarClient::sendCommandAndReadReply(24811, reqLine, reply, 3000);
+      }
+      if (!reply.empty()) {
         const QJsonDocument respDoc = QJsonDocument::fromJson(QByteArray::fromStdString(reply));
         if (respDoc.isObject() && respDoc.object().value("ok").toBool(false)) {
           QStringList mounted;
@@ -294,10 +298,13 @@ void PortalClipboard::claimOwnership(EiClipboard *cache, XdpSession *session)
             std::scoped_lock lock{s_mountedPathsMutex};
             s_mountedFusePaths = mounted;
             hasMountedFiles = true;
+            LOG_INFO("mounted %lld remote clipboard item(s) via Ubuntu FUSE", static_cast<long long>(mounted.size()));
           }
+        } else {
+          LOG_WARN("ubuntu sidecar clip_mount_remote failed: %s", reply.c_str());
         }
       } else {
-        LOG_WARN("clipboard failed to mount remote files via Ubuntu sidecar FUSE");
+        LOG_WARN("clipboard failed to reach Ubuntu sidecar on 127.0.0.1:24811 for FUSE mount");
       }
     }
   }
