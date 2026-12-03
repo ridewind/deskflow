@@ -53,20 +53,15 @@ QByteArray formatFusePathsForMime(const QStringList &paths, const char *mime)
     uris.append(QUrl::fromLocalFile(path).toEncoded());
   }
   if (g_strcmp0(mime, "x-special/gnome-copied-files") == 0) {
-    return QByteArrayLiteral("copy
-") + uris.join('
-');
+    return QByteArrayLiteral("copy\n") + uris.join('\n');
   }
-  return uris.join("
-") + "
-";
+  return uris.join("\r\n") + "\r\n";
 }
 
 QStringList parseLocalFilePathsFromMime(const QByteArray &bytes)
 {
   QStringList out;
-  const QList<QByteArray> lines = bytes.split('
-');
+  const QList<QByteArray> lines = bytes.split('\n');
   for (QByteArray line : lines) {
     line = line.trimmed();
     if (line.isEmpty() || line.startsWith('#'))
