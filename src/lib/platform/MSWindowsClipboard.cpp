@@ -174,7 +174,27 @@ IClipboard::Time MSWindowsClipboard::getTime() const
 bool MSWindowsClipboard::has(Format format) const
 {
   if (format == Format::FileList) {
-    return (IsClipboardFormatAvailable(CF_HDROP) != 0) && !isOwnedByDeskflow();
+    const bool hasDrop = (IsClipboardFormatAvailable(CF_HDROP) != 0);
+    const bool owned = isOwnedByDeskflow();
+    if (!hasDrop && !owned && !IsClipboardFormatAvailable(CF_UNICODETEXT) && !IsClipboardFormatAvailable(CF_DIB)) {
+      std::string fmts;
+      UINT fmt = 0;
+      int n = 0;
+      while ((fmt = EnumClipboardFormats(fmt)) != 0 && n < 12) {
+        char nameBuf[128] = {};
+        if (GetClipboardFormatNameA(fmt, nameBuf, sizeof(nameBuf)) > 0) {
+          fmts += nameBuf;
+        } else {
+          fmts += std::to_string(fmt);
+        }
+        fmts += ",";
+        ++n;
+      }
+      if (!fmts.empty()) {
+        LOG_INFO("windows clipboard has no CF_HDROP/text/dib; formats=%s", fmts.c_str());
+      }
+    }
+    return hasDrop && !owned;
   }
   for (ConverterList::const_iterator index = m_converters.begin(); index != m_converters.end(); ++index) {
     IMSWindowsClipboardConverter *converter = *index;

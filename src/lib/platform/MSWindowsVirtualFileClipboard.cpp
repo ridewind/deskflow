@@ -133,8 +133,10 @@ public:
     const uint64_t avail = m_fileSize - m_pos;
     const uint64_t capped = (std::min)(static_cast<uint64_t>(cb), avail);
     const uint32_t toRead = static_cast<uint32_t>((std::min)(capped, static_cast<uint64_t>(kMaxStreamReadChunk)));
-    if (!ensureSocket())
+    if (!ensureSocket()) {
+      LOG_WARN("virtual file stream failed to connect to local sidecar read proxy 127.0.0.1:%u", kLocalReadProxyPort);
       return STG_E_READFAULT;
+    }
 
     // Request: [clip_id: u64][file_id: u32][file_size: u64][offset: u64][len: u32]
     char req[32];
@@ -159,6 +161,9 @@ public:
     uint32_t nbytes = 0;
     std::memcpy(&nbytes, respHdr + 1, 4);
     if (status != 0 || nbytes > toRead) {
+      LOG_WARN("virtual file stream remote read failed status=%u nbytes=%u clip_id=%llu file_id=%u off=%llu",
+               static_cast<unsigned>(status), nbytes,
+               static_cast<unsigned long long>(m_clipId), m_fileId, static_cast<unsigned long long>(m_pos));
       closeSocket();
       return STG_E_READFAULT;
     }
@@ -449,6 +454,7 @@ public:
 
     if (pformatetcIn->cfFormat == m_cfFileDescriptor && (pformatetcIn->tymed & TYMED_HGLOBAL)) {
       const size_t count = m_entries.size();
+      LOG_INFO("virtual file clipboard GetData(FileGroupDescriptorW) count=%zu", count);
       const size_t totalBytes = sizeof(UINT) + count * sizeof(FILEDESCRIPTORW);
       HGLOBAL hMem = GlobalAlloc(GHND, totalBytes);
       if (!hMem)
@@ -479,6 +485,8 @@ public:
       if (idx < 0 || static_cast<size_t>(idx) >= m_entries.size())
         return DV_E_LINDEX;
       const auto &e = m_entries[static_cast<size_t>(idx)];
+      LOG_INFO("virtual file clipboard GetData(FileContents) idx=%ld file_id=%u size=%llu",
+               idx, e.id, static_cast<unsigned long long>(e.size));
       pmedium->tymed = TYMED_ISTREAM;
       pmedium->pstm = new RemoteFileStream(m_clipId, e.id, e.size);
       pmedium->pUnkForRelease = nullptr;
@@ -604,6 +612,17 @@ LRESULT CALLBACK MSWindowsVirtualFileClipboard::wndProc(HWND hwnd, UINT msg, WPA
 
 void MSWindowsVirtualFileClipboard::staThreadMain()
 {
+  // Allow Medium-IL Explorer to call into our IDataObject/IStream even when
+  // deskflow-core.exe is launched by the SYSTEM deskflow-daemon service.
+  SECURITY_DESCRIPTOR sd{};
+  if (InitializeSecurityDescriptor(&sd, SECURITY_DESCRIPTOR_REVISION) &&
+      SetSecurityDescriptorDacl(&sd, TRUE, nullptr, FALSE)) {
+    HRESULT secHr = CoInitializeSecurity(
+        &sd, -1, nullptr, nullptr, RPC_C_AUTHN_LEVEL_NONE, RPC_C_IMP_LEVEL_IMPERSONATE, nullptr, EOAC_NONE, nullptr
+    );
+    LOG_DEBUG("virtual file clipboard CoInitializeSecurity hr=0x%lx", static_cast<unsigned long>(secHr));
+  }
+
   HRESULT hr = OleInitialize(nullptr);
   if (FAILED(hr)) {
     LOG_WARN("virtual file clipboard: OleInitialize failed hr=0x%lx", static_cast<unsigned long>(hr));
