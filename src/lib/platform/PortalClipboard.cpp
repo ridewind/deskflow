@@ -158,31 +158,6 @@ QByteArray PortalClipboard::encodeFormat(IClipboard::Format format, const QByteA
   if (data.isEmpty())
     return {};
 
-  if (format == IClipboard::Format::FileList) {
-    const QStringList paths = parseLocalFilePathsFromMime(bytes);
-    if (paths.isEmpty())
-      return {};
-    QJsonArray arr;
-    for (const QString &p : paths)
-      arr.append(p);
-    QJsonObject req;
-    req.insert("cmd", "clip_export_files");
-    req.insert("paths", arr);
-    const std::string reqLine = QJsonDocument(req).toJson(QJsonDocument::Compact).toStdString();
-    std::string reply;
-    if (!WindowSidecarClient::sendCommandAndReadReply(24811, reqLine, reply, 3000)) {
-      LOG_WARN("clipboard failed to export Ubuntu files via sidecar");
-      return {};
-    }
-    const QJsonDocument respDoc = QJsonDocument::fromJson(QByteArray::fromStdString(reply));
-    if (!respDoc.isObject() || !respDoc.object().value("ok").toBool(false))
-      return {};
-    const QJsonObject manifestObj = respDoc.object().value("manifest").toObject();
-    if (manifestObj.isEmpty())
-      return {};
-    return QJsonDocument(manifestObj).toJson(QJsonDocument::Compact);
-  }
-
   if (format == IClipboard::Format::Bitmap) {
     const auto bmpFile = dibToBmp(data);
     if (bmpFile.isEmpty()) {
@@ -213,6 +188,31 @@ QByteArray PortalClipboard::decodeFormat(IClipboard::Format format, const QByteA
 {
   if (bytes.isEmpty())
     return {};
+
+  if (format == IClipboard::Format::FileList) {
+    const QStringList paths = parseLocalFilePathsFromMime(bytes);
+    if (paths.isEmpty())
+      return {};
+    QJsonArray arr;
+    for (const QString &p : paths)
+      arr.append(p);
+    QJsonObject req;
+    req.insert("cmd", "clip_export_files");
+    req.insert("paths", arr);
+    const std::string reqLine = QJsonDocument(req).toJson(QJsonDocument::Compact).toStdString();
+    std::string reply;
+    if (!WindowSidecarClient::sendCommandAndReadReply(24811, reqLine, reply, 3000)) {
+      LOG_WARN("clipboard failed to export Ubuntu files via sidecar");
+      return {};
+    }
+    const QJsonDocument respDoc = QJsonDocument::fromJson(QByteArray::fromStdString(reply));
+    if (!respDoc.isObject() || !respDoc.object().value("ok").toBool(false))
+      return {};
+    const QJsonObject manifestObj = respDoc.object().value("manifest").toObject();
+    if (manifestObj.isEmpty())
+      return {};
+    return QJsonDocument(manifestObj).toJson(QJsonDocument::Compact);
+  }
 
   if (format == IClipboard::Format::Bitmap) {
     QImage image;
