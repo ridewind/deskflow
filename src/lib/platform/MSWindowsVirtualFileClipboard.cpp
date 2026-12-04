@@ -447,9 +447,9 @@ public:
       return DV_E_LINDEX;
     }
     char fmtName[128] = {};
-    if (GetClipboardFormatNameA(pformatetcIn->cfFormat, fmtName, sizeof(fmtName)) > 0) {
-      LOG_DEBUG("virtual file clipboard GetData unsupported fmt=%s lindex=%ld tymed=0x%lx",
-                fmtName, pformatetcIn->lindex, pformatetcIn->tymed);
+    if (GetClipboardFormatNameA(pformatetc->cfFormat, fmtName, sizeof(fmtName)) > 0) {
+      LOG_DEBUG("virtual file clipboard QueryGetData unsupported fmt=%s lindex=%ld tymed=0x%lx",
+                fmtName, pformatetc->lindex, pformatetc->tymed);
     }
     return DV_E_FORMATETC;
   }
