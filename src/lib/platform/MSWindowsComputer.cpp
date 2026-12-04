@@ -437,14 +437,14 @@ bool MSWindowsComputer::getClipboard(ClipboardID, IClipboard *dst) const
   MSWindowsClipboard src(m_window);
   Clipboard::copy(dst, &src);
 
-  static const UINT cfDataObject = RegisterClipboardFormatW(L"DataObject");
-  if (!MSWindowsClipboard::isOwnedByDeskflow() && IsClipboardFormatAvailable(cfDataObject)) {
-    bool alreadyHasFiles = false;
+  if (!MSWindowsClipboard::isOwnedByDeskflow()) {
+    bool hasAnyFormat = false;
     if (dst->open(0)) {
-      alreadyHasFiles = dst->has(IClipboard::Format::FileList);
+      hasAnyFormat = dst->has(IClipboard::Format::Text) || dst->has(IClipboard::Format::HTML) ||
+                     dst->has(IClipboard::Format::Bitmap) || dst->has(IClipboard::Format::FileList);
       dst->close();
     }
-    if (!alreadyHasFiles) {
+    if (!hasAnyFormat) {
       const std::string manifest = deskflow::MSWindowsVirtualFileClipboard::instance().exportOleClipboardFiles();
       if (!manifest.empty() && dst->open(0)) {
         dst->add(IClipboard::Format::FileList, manifest);
@@ -988,7 +988,13 @@ BOOL CALLBACK enumVirtualWindowsProc(HWND hwnd, LPARAM lParam)
   }
   const LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
   const LONG_PTR exStyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-  if ((style & WS_CHILD) != 0 || (exStyle & WS_EX_TOOLWINDOW) != 0 || GetWindow(hwnd, GW_OWNER) != nullptr) {
+  if ((style & WS_CHILD) != 0 ||
+      (exStyle & (WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT)) != 0 ||
+      GetWindow(hwnd, GW_OWNER) != nullptr) {
+    return TRUE;
+  }
+  // Skip borderless untitled popup overlays (e.g., WeChat Alt+A screenshot overlay)
+  if ((style & WS_CAPTION) == 0 && GetWindowTextLengthW(hwnd) == 0) {
     return TRUE;
   }
 
@@ -1021,6 +1027,13 @@ BOOL CALLBACK enumVirtualWindowsProc(HWND hwnd, LPARAM lParam)
     return TRUE;
   }
 
+  // Window must be confined to the virtual monitor (exclude multi-monitor full-desktop
+  // screenshot overlays such as WeChat Alt+A / Snipping Tool that span both displays).
+  constexpr int32_t kSlack = 24;
+  if (r.left < ctx->virtualRect.left - kSlack || r.top < ctx->virtualRect.top - kSlack ||
+      r.right > ctx->virtualRect.right + kSlack || r.bottom > ctx->virtualRect.bottom + kSlack) {
+    return TRUE;
+  }
   const int32_t cx = static_cast<int32_t>(r.left) + (w / 2);
   const int32_t cy = static_cast<int32_t>(r.top) + (h / 2);
   if (cx >= ctx->virtualRect.left && cx < ctx->virtualRect.right &&

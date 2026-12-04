@@ -446,6 +446,11 @@ public:
       }
       return DV_E_LINDEX;
     }
+    char fmtName[128] = {};
+    if (GetClipboardFormatNameA(pformatetcIn->cfFormat, fmtName, sizeof(fmtName)) > 0) {
+      LOG_DEBUG("virtual file clipboard GetData unsupported fmt=%s lindex=%ld tymed=0x%lx",
+                fmtName, pformatetcIn->lindex, pformatetcIn->tymed);
+    }
     return DV_E_FORMATETC;
   }
 
@@ -624,14 +629,10 @@ void MSWindowsVirtualFileClipboard::staThreadMain()
 {
   // Allow Medium-IL Explorer to call into our IDataObject/IStream even when
   // deskflow-core.exe is launched by the SYSTEM deskflow-daemon service.
-  SECURITY_DESCRIPTOR sd{};
-  if (InitializeSecurityDescriptor(&sd, SECURITY_DESCRIPTOR_REVISION) &&
-      SetSecurityDescriptorDacl(&sd, TRUE, nullptr, FALSE)) {
-    HRESULT secHr = CoInitializeSecurity(
-        &sd, -1, nullptr, nullptr, RPC_C_AUTHN_LEVEL_NONE, RPC_C_IMP_LEVEL_IMPERSONATE, nullptr, EOAC_NONE, nullptr
-    );
-    LOG_DEBUG("virtual file clipboard CoInitializeSecurity hr=0x%lx", static_cast<unsigned long>(secHr));
-  }
+  HRESULT secHr = CoInitializeSecurity(
+      nullptr, -1, nullptr, nullptr, RPC_C_AUTHN_LEVEL_NONE, RPC_C_IMP_LEVEL_IMPERSONATE, nullptr, EOAC_NONE, nullptr
+  );
+  LOG_DEBUG("virtual file clipboard CoInitializeSecurity hr=0x%lx", static_cast<unsigned long>(secHr));
 
   HRESULT hr = OleInitialize(nullptr);
   if (FAILED(hr)) {
@@ -745,7 +746,7 @@ std::string MSWindowsVirtualFileClipboard::exportOleFilesOnSta()
   IDataObject *dataObj = nullptr;
   HRESULT hr = OleGetClipboard(&dataObj);
   if (FAILED(hr) || !dataObj) {
-    LOG_DEBUG("OleGetClipboard failed: hr=0x%lx", static_cast<unsigned long>(hr));
+    LOG_INFO("OleGetClipboard failed: hr=0x%lx", static_cast<unsigned long>(hr));
     return {};
   }
 
