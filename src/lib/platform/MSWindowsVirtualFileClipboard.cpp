@@ -734,8 +734,10 @@ void MSWindowsVirtualFileClipboard::applyPendingManifestOnSta()
 std::string MSWindowsVirtualFileClipboard::exportOleClipboardFiles()
 {
   ensureThreadStarted();
-  if (!m_hwnd)
+  if (!m_hwnd) {
+    LOG_WARN("exportOleClipboardFiles: STA message window not initialized");
     return {};
+  }
   std::string out;
   SendMessageW(m_hwnd, kMsgExportOleFiles, 0, reinterpret_cast<LPARAM>(&out));
   return out;
@@ -743,10 +745,22 @@ std::string MSWindowsVirtualFileClipboard::exportOleClipboardFiles()
 
 std::string MSWindowsVirtualFileClipboard::exportOleFilesOnSta()
 {
+  HWND ownerHwnd = GetClipboardOwner();
+  char ownerClass[128] = "(none)";
+  DWORD ownerPid = 0;
+  if (ownerHwnd) {
+    GetClassNameA(ownerHwnd, ownerClass, sizeof(ownerClass));
+    GetWindowThreadProcessId(ownerHwnd, &ownerPid);
+  }
+  const int totalFmts = CountClipboardFormats();
+
   IDataObject *dataObj = nullptr;
-  HRESULT hr = OleGetClipboard(&dataObj);
-  if (FAILED(hr) || !dataObj) {
-    LOG_INFO("OleGetClipboard failed: hr=0x%lx", static_cast<unsigned long>(hr));
+  HRESULT hrOle = OleGetClipboard(&dataObj);
+  if (FAILED(hrOle) || !dataObj) {
+    LOG_INFO(
+        "exportOleFilesOnSta: OleGetClipboard failed hr=0x%lx owner=%s(pid=%lu) countFmts=%d",
+        static_cast<unsigned long>(hrOle), ownerClass, static_cast<unsigned long>(ownerPid), totalFmts
+    );
     return {};
   }
 
@@ -755,7 +769,8 @@ std::string MSWindowsVirtualFileClipboard::exportOleFilesOnSta()
   // 1) Try CF_HDROP via IDataObject::GetData
   FORMATETC feDrop{CF_HDROP, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
   STGMEDIUM medDrop{};
-  if (SUCCEEDED(dataObj->GetData(&feDrop, &medDrop))) {
+  HRESULT hrDrop = dataObj->GetData(&feDrop, &medDrop);
+  if (SUCCEEDED(hrDrop)) {
     if (medDrop.tymed == TYMED_HGLOBAL && medDrop.hGlobal) {
       auto hDrop = static_cast<HDROP>(medDrop.hGlobal);
       const UINT count = DragQueryFileW(hDrop, 0xFFFFFFFFu, nullptr, 0);
@@ -772,11 +787,13 @@ std::string MSWindowsVirtualFileClipboard::exportOleFilesOnSta()
   }
 
   // 2) Fallback: Try CFSTR_SHELLIDLIST (CIDA)
+  HRESULT hrIdl = S_FALSE;
   if (paths.isEmpty()) {
     const CLIPFORMAT cfShellIdList = static_cast<CLIPFORMAT>(RegisterClipboardFormatW(CFSTR_SHELLIDLIST));
     FORMATETC feIdl{cfShellIdList, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
     STGMEDIUM medIdl{};
-    if (SUCCEEDED(dataObj->GetData(&feIdl, &medIdl))) {
+    hrIdl = dataObj->GetData(&feIdl, &medIdl);
+    if (SUCCEEDED(hrIdl)) {
       if (medIdl.tymed == TYMED_HGLOBAL && medIdl.hGlobal) {
         const auto *cida = static_cast<const CIDA *>(GlobalLock(medIdl.hGlobal));
         if (cida && cida->cidl > 0) {
@@ -800,11 +817,30 @@ std::string MSWindowsVirtualFileClipboard::exportOleFilesOnSta()
     }
   }
 
+  // 3) Fallback: Try FileNameW (single file path)
+  HRESULT hrFnW = S_FALSE;
   if (paths.isEmpty()) {
-    // Diagnostic: list formats exposed by the OLE DataObject
+    const CLIPFORMAT cfFileNameW = static_cast<CLIPFORMAT>(RegisterClipboardFormatW(L"FileNameW"));
+    FORMATETC feFnW{cfFileNameW, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
+    STGMEDIUM medFnW{};
+    hrFnW = dataObj->GetData(&feFnW, &medFnW);
+    if (SUCCEEDED(hrFnW)) {
+      if (medFnW.tymed == TYMED_HGLOBAL && medFnW.hGlobal) {
+        const auto *wstr = static_cast<const wchar_t *>(GlobalLock(medFnW.hGlobal));
+        if (wstr && wstr[0] != L'\0') {
+          paths.append(QString::fromWCharArray(wstr));
+        }
+        GlobalUnlock(medFnW.hGlobal);
+      }
+      ReleaseStgMedium(&medFnW);
+    }
+  }
+
+  if (paths.isEmpty()) {
     IEnumFORMATETC *enumFmt = nullptr;
-    if (SUCCEEDED(dataObj->EnumFormatEtc(DATADIR_GET, &enumFmt)) && enumFmt) {
-      std::string fmts;
+    HRESULT hrEnum = dataObj->EnumFormatEtc(DATADIR_GET, &enumFmt);
+    std::string fmts;
+    if (SUCCEEDED(hrEnum) && enumFmt) {
       FORMATETC fe{};
       ULONG fetched = 0;
       int n = 0;
@@ -819,10 +855,13 @@ std::string MSWindowsVirtualFileClipboard::exportOleFilesOnSta()
         ++n;
       }
       enumFmt->Release();
-      if (!fmts.empty()) {
-        LOG_INFO("OLE DataObject had no extractable files; enum formats=%s", fmts.c_str());
-      }
     }
+    LOG_INFO(
+        "exportOleFilesOnSta: no files extracted; owner=%s(pid=%lu) countFmts=%d hrDrop=0x%lx hrIdl=0x%lx hrFnW=0x%lx hrEnum=0x%lx enumFmts=%s",
+        ownerClass, static_cast<unsigned long>(ownerPid), totalFmts,
+        static_cast<unsigned long>(hrDrop), static_cast<unsigned long>(hrIdl),
+        static_cast<unsigned long>(hrFnW), static_cast<unsigned long>(hrEnum), fmts.c_str()
+    );
     dataObj->Release();
     return {};
   }
