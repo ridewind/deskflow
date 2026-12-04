@@ -22,6 +22,7 @@
 #include "deskflow/Clipboard.h"
 #include "deskflow/DisplayException.h"
 #include "deskflow/KeyMap.h"
+#include "deskflow/WindowSidecarClient.h"
 #include "platform/MSWindowsClipboard.h"
 #include "platform/MSWindowsVirtualFileClipboard.h"
 #include "platform/MSWindowsDesks.h"
