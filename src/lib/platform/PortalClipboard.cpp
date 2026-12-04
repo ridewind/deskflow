@@ -202,8 +202,11 @@ QByteArray PortalClipboard::decodeFormat(IClipboard::Format format, const QByteA
     const std::string reqLine = QJsonDocument(req).toJson(QJsonDocument::Compact).toStdString();
     std::string reply;
     if (!WindowSidecarClient::sendCommandAndReadReply(24811, reqLine, reply, 3000)) {
-      LOG_WARN("clipboard failed to export Ubuntu files via sidecar");
-      return {};
+      WindowSidecarClient::ensureSidecarRunning(false, 24811);
+      if (!WindowSidecarClient::sendCommandAndReadReply(24811, reqLine, reply, 3000)) {
+        LOG_WARN("clipboard failed to export Ubuntu files via sidecar on 127.0.0.1:24811");
+        return {};
+      }
     }
     const QJsonDocument respDoc = QJsonDocument::fromJson(QByteArray::fromStdString(reply));
     if (!respDoc.isObject() || !respDoc.object().value("ok").toBool(false))

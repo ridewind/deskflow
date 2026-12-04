@@ -31,6 +31,11 @@ public:
   /// Replace the Windows clipboard with virtual files described by \p manifestJson.
   void setRemoteManifest(const std::string &manifestJson);
 
+  /// Fallback for Windows 11 clipboards that only expose OLE DataObject:
+  /// queries OleGetClipboard() on the STA thread for CF_HDROP / CFSTR_SHELLIDLIST
+  /// and exports the paths via Windows sidecar (127.0.0.1:24810).
+  std::string exportOleClipboardFiles();
+
 private:
   MSWindowsVirtualFileClipboard() = default;
   ~MSWindowsVirtualFileClipboard();
@@ -41,6 +46,7 @@ private:
   void ensureThreadStarted();
   void staThreadMain();
   void applyPendingManifestOnSta();
+  std::string exportOleFilesOnSta();
 
   static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
 

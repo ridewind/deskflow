@@ -23,6 +23,7 @@
 #include "deskflow/DisplayException.h"
 #include "deskflow/KeyMap.h"
 #include "platform/MSWindowsClipboard.h"
+#include "platform/MSWindowsVirtualFileClipboard.h"
 #include "platform/MSWindowsDesks.h"
 #include "platform/MSWindowsEventQueueBuffer.h"
 #include "platform/MSWindowsKeyState.h"
@@ -435,6 +436,22 @@ bool MSWindowsComputer::getClipboard(ClipboardID, IClipboard *dst) const
 {
   MSWindowsClipboard src(m_window);
   Clipboard::copy(dst, &src);
+
+  static const UINT cfDataObject = RegisterClipboardFormatW(L"DataObject");
+  if (!MSWindowsClipboard::isOwnedByDeskflow() && IsClipboardFormatAvailable(cfDataObject)) {
+    bool alreadyHasFiles = false;
+    if (dst->open(0)) {
+      alreadyHasFiles = dst->has(IClipboard::Format::FileList);
+      dst->close();
+    }
+    if (!alreadyHasFiles) {
+      const std::string manifest = deskflow::MSWindowsVirtualFileClipboard::instance().exportOleClipboardFiles();
+      if (!manifest.empty() && dst->open(0)) {
+        dst->add(IClipboard::Format::FileList, manifest);
+        dst->close();
+      }
+    }
+  }
   return true;
 }
 

@@ -9,6 +9,7 @@
 #include "platform/MSWindowsVirtualFileClipboard.h"
 
 #include "base/Log.h"
+#include "deskflow/WindowSidecarClient.h"
 #include "platform/MSWindowsClipboard.h"
 
 #include <QJsonArray>
@@ -17,6 +18,7 @@
 #include <QString>
 
 #include <ole2.h>
+#include <shellapi.h>
 #include <shlobj.h>
 
 #include <algorithm>
@@ -30,6 +32,7 @@ namespace deskflow {
 namespace {
 
 constexpr UINT kMsgApplyManifest = WM_APP + 101;
+constexpr UINT kMsgExportOleFiles = WM_APP + 102;
 constexpr uint16_t kLocalReadProxyPort = 24812;
 constexpr uint32_t kMaxStreamReadChunk = 1024 * 1024; // 1 MiB
 
@@ -607,6 +610,13 @@ LRESULT CALLBACK MSWindowsVirtualFileClipboard::wndProc(HWND hwnd, UINT msg, WPA
       self->applyPendingManifestOnSta();
     return 0;
   }
+  if (msg == kMsgExportOleFiles) {
+    auto *self = reinterpret_cast<MSWindowsVirtualFileClipboard *>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    auto *out = reinterpret_cast<std::string *>(lParam);
+    if (self && out)
+      *out = self->exportOleFilesOnSta();
+    return 0;
+  }
   return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
@@ -717,6 +727,133 @@ void MSWindowsVirtualFileClipboard::applyPendingManifestOnSta()
   } else {
     LOG_WARN("OleSetClipboard failed for virtual files after retries: hr=0x%lx", static_cast<unsigned long>(hr));
   }
+}
+
+
+std::string MSWindowsVirtualFileClipboard::exportOleClipboardFiles()
+{
+  ensureThreadStarted();
+  if (!m_hwnd)
+    return {};
+  std::string out;
+  SendMessageW(m_hwnd, kMsgExportOleFiles, 0, reinterpret_cast<LPARAM>(&out));
+  return out;
+}
+
+std::string MSWindowsVirtualFileClipboard::exportOleFilesOnSta()
+{
+  IDataObject *dataObj = nullptr;
+  HRESULT hr = OleGetClipboard(&dataObj);
+  if (FAILED(hr) || !dataObj) {
+    LOG_DEBUG("OleGetClipboard failed: hr=0x%lx", static_cast<unsigned long>(hr));
+    return {};
+  }
+
+  QJsonArray paths;
+
+  // 1) Try CF_HDROP via IDataObject::GetData
+  FORMATETC feDrop{CF_HDROP, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
+  STGMEDIUM medDrop{};
+  if (SUCCEEDED(dataObj->GetData(&feDrop, &medDrop))) {
+    if (medDrop.tymed == TYMED_HGLOBAL && medDrop.hGlobal) {
+      auto hDrop = static_cast<HDROP>(medDrop.hGlobal);
+      const UINT count = DragQueryFileW(hDrop, 0xFFFFFFFFu, nullptr, 0);
+      for (UINT i = 0; i < count; ++i) {
+        const UINT len = DragQueryFileW(hDrop, i, nullptr, 0);
+        if (len == 0)
+          continue;
+        std::wstring buf(len + 1, L'\0');
+        DragQueryFileW(hDrop, i, buf.data(), len + 1);
+        paths.append(QString::fromWCharArray(buf.c_str(), static_cast<qsizetype>(len)));
+      }
+    }
+    ReleaseStgMedium(&medDrop);
+  }
+
+  // 2) Fallback: Try CFSTR_SHELLIDLIST (CIDA)
+  if (paths.isEmpty()) {
+    const CLIPFORMAT cfShellIdList = static_cast<CLIPFORMAT>(RegisterClipboardFormatW(CFSTR_SHELLIDLIST));
+    FORMATETC feIdl{cfShellIdList, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
+    STGMEDIUM medIdl{};
+    if (SUCCEEDED(dataObj->GetData(&feIdl, &medIdl))) {
+      if (medIdl.tymed == TYMED_HGLOBAL && medIdl.hGlobal) {
+        const auto *cida = static_cast<const CIDA *>(GlobalLock(medIdl.hGlobal));
+        if (cida && cida->cidl > 0) {
+          const auto *base = reinterpret_cast<const BYTE *>(cida);
+          const auto *parentPidl = reinterpret_cast<LPCITEMIDLIST>(base + cida->aoffset[0]);
+          for (UINT i = 1; i <= cida->cidl; ++i) {
+            const auto *childPidl = reinterpret_cast<LPCITEMIDLIST>(base + cida->aoffset[i]);
+            LPITEMIDLIST fullPidl = ILCombine(parentPidl, childPidl);
+            if (fullPidl) {
+              wchar_t pathBuf[MAX_PATH] = {};
+              if (SHGetPathFromIDListW(fullPidl, pathBuf) && pathBuf[0] != L'\0') {
+                paths.append(QString::fromWCharArray(pathBuf));
+              }
+              ILFree(fullPidl);
+            }
+          }
+        }
+        GlobalUnlock(medIdl.hGlobal);
+      }
+      ReleaseStgMedium(&medIdl);
+    }
+  }
+
+  if (paths.isEmpty()) {
+    // Diagnostic: list formats exposed by the OLE DataObject
+    IEnumFORMATETC *enumFmt = nullptr;
+    if (SUCCEEDED(dataObj->EnumFormatEtc(DATADIR_GET, &enumFmt)) && enumFmt) {
+      std::string fmts;
+      FORMATETC fe{};
+      ULONG fetched = 0;
+      int n = 0;
+      while (enumFmt->Next(1, &fe, &fetched) == S_OK && fetched == 1 && n < 12) {
+        char nameBuf[128] = {};
+        if (GetClipboardFormatNameA(fe.cfFormat, nameBuf, sizeof(nameBuf)) > 0) {
+          fmts += nameBuf;
+        } else {
+          fmts += std::to_string(fe.cfFormat);
+        }
+        fmts += ",";
+        ++n;
+      }
+      enumFmt->Release();
+      if (!fmts.empty()) {
+        LOG_INFO("OLE DataObject had no extractable files; enum formats=%s", fmts.c_str());
+      }
+    }
+    dataObj->Release();
+    return {};
+  }
+
+  dataObj->Release();
+
+  QJsonObject req;
+  req.insert("cmd", "clip_export_files");
+  req.insert("paths", paths);
+  const std::string reqLine = QJsonDocument(req).toJson(QJsonDocument::Compact).toStdString();
+  std::string reply;
+  if (!WindowSidecarClient::sendCommandAndReadReply(24810, reqLine, reply, 3000)) {
+    WindowSidecarClient::ensureSidecarRunning(true, 24810);
+    if (!WindowSidecarClient::sendCommandAndReadReply(24810, reqLine, reply, 3000)) {
+      LOG_WARN("failed to export Windows OLE clipboard files via sidecar on 127.0.0.1:24810");
+      return {};
+    }
+  }
+  const QJsonDocument respDoc = QJsonDocument::fromJson(QByteArray::fromStdString(reply));
+  if (!respDoc.isObject() || !respDoc.object().value("ok").toBool(false)) {
+    LOG_WARN("windows sidecar clip_export_files (OLE) failed: %s", reply.c_str());
+    return {};
+  }
+  const QJsonObject manifestObj = respDoc.object().value("manifest").toObject();
+  if (manifestObj.isEmpty())
+    return {};
+  std::string manifestJson = QJsonDocument(manifestObj).toJson(QJsonDocument::Compact).toStdString();
+  LOG_INFO(
+      "exported %lld Windows OLE clipboard file(s) via sidecar (manifest %zu bytes)",
+      static_cast<long long>(paths.size()), manifestJson.size()
+  );
+  return manifestJson;
 }
 
 } // namespace deskflow

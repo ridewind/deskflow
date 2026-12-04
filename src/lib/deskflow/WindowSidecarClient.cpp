@@ -196,6 +196,7 @@ bool WindowSidecarClient::ensureSidecarRunning(bool serverMode, uint16_t control
   std::filesystem::path dir = std::filesystem::path(exePathBuf).parent_path();
   std::filesystem::path sidecarBin = dir / "deskflow-window-sidecar";
   if (!std::filesystem::exists(sidecarBin)) {
+    LOG_WARN("bundled linux sidecar binary not found at %s", sidecarBin.c_str());
     return false;
   }
 
@@ -227,7 +228,11 @@ bool WindowSidecarClient::ensureSidecarRunning(bool serverMode, uint16_t control
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
   }
-  return isPortListening(controlPort);
+  const bool ready = isPortListening(controlPort);
+  if (!ready) {
+    LOG_WARN("sidecar started but control port 127.0.0.1:%u is not listening yet", controlPort);
+  }
+  return ready;
 }
 
 void WindowSidecarClient::stopManagedSidecar()
