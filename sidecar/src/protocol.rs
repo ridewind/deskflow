@@ -33,6 +33,7 @@ pub enum ServerControlRequest {
     ClipExportFiles {
         paths: Vec<String>,
     },
+    ClipReadAndExportFiles,
 }
 
 #[derive(Debug, Serialize)]

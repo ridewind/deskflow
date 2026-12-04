@@ -166,17 +166,52 @@ bool WindowSidecarClient::ensureSidecarRunning(bool serverMode, uint16_t control
   std::wstring cmdLine = L"\"" + sidecarExe.wstring() + L"\" --mode " + (serverMode ? L"server" : L"client");
   STARTUPINFOW si{};
   si.cb = sizeof(si);
+  wchar_t desktopName[] = L"winsta0\\default";
+  si.lpDesktop = desktopName;
   PROCESS_INFORMATION pi{};
-  if (!CreateProcessW(
-          sidecarExe.c_str(), cmdLine.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, dir.c_str(), &si, &pi
-      )) {
-    LOG_WARN("failed to auto-start windows sidecar: error=%lu", GetLastError());
-    return false;
+
+  bool startedAsUser = false;
+  if (HWND shellWnd = GetShellWindow()) {
+    DWORD explorerPid = 0;
+    GetWindowThreadProcessId(shellWnd, &explorerPid);
+    if (explorerPid != 0) {
+      if (HANDLE hExplorer = OpenProcess(PROCESS_QUERY_INFORMATION, FALSE, explorerPid)) {
+        HANDLE hUserToken = nullptr;
+        if (OpenProcessToken(hExplorer, TOKEN_DUPLICATE | TOKEN_QUERY, &hUserToken)) {
+          HANDLE hPrimaryToken = nullptr;
+          if (DuplicateTokenEx(
+                  hUserToken, MAXIMUM_ALLOWED, nullptr, SecurityImpersonation, TokenPrimary, &hPrimaryToken
+              )) {
+            std::wstring cmdCopy = cmdLine;
+            if (CreateProcessAsUserW(
+                    hPrimaryToken, sidecarExe.c_str(), cmdCopy.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
+                    nullptr, dir.c_str(), &si, &pi
+                )) {
+              startedAsUser = true;
+              LOG_INFO("auto-started bundled sidecar as desktop user (pid=%lu)", pi.dwProcessId);
+            }
+            CloseHandle(hPrimaryToken);
+          }
+          CloseHandle(hUserToken);
+        }
+        CloseHandle(hExplorer);
+      }
+    }
+  }
+
+  if (!startedAsUser) {
+    si.lpDesktop = nullptr;
+    if (!CreateProcessW(
+            sidecarExe.c_str(), cmdLine.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, dir.c_str(), &si, &pi
+        )) {
+      LOG_WARN("failed to auto-start windows sidecar: error=%lu", GetLastError());
+      return false;
+    }
+    LOG_INFO("auto-started bundled sidecar silently (pid=%lu)", pi.dwProcessId);
   }
 
   CloseHandle(pi.hThread);
   g_managedSidecarProcess = pi.hProcess;
-  LOG_INFO("auto-started bundled sidecar silently (pid=%lu)", pi.dwProcessId);
 #else
   if (g_managedSidecarPid > 0) {
     int status = 0;

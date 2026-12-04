@@ -445,7 +445,29 @@ bool MSWindowsComputer::getClipboard(ClipboardID, IClipboard *dst) const
       dst->close();
     }
     if (!hasAnyFormat) {
-      const std::string manifest = deskflow::MSWindowsVirtualFileClipboard::instance().exportOleClipboardFiles();
+      std::string manifest;
+      std::string reply;
+      if (!deskflow::WindowSidecarClient::sendCommandAndReadReply(
+              24810, "{\"cmd\":\"clip_read_and_export_files\"}", reply, 3000
+          )) {
+        deskflow::WindowSidecarClient::ensureSidecarRunning(true, 24810);
+        deskflow::WindowSidecarClient::sendCommandAndReadReply(
+            24810, "{\"cmd\":\"clip_read_and_export_files\"}", reply, 3000
+        );
+      }
+      if (!reply.empty()) {
+        const QJsonDocument respDoc = QJsonDocument::fromJson(QByteArray::fromStdString(reply));
+        if (respDoc.isObject() && respDoc.object().value("ok").toBool(false)) {
+          const QJsonObject manifestObj = respDoc.object().value("manifest").toObject();
+          if (!manifestObj.isEmpty()) {
+            manifest = QJsonDocument(manifestObj).toJson(QJsonDocument::Compact).toStdString();
+            LOG_INFO("exported Windows clipboard files via user-session sidecar (manifest %zu bytes)", manifest.size());
+          }
+        }
+      }
+      if (manifest.empty()) {
+        manifest = deskflow::MSWindowsVirtualFileClipboard::instance().exportOleClipboardFiles();
+      }
       if (!manifest.empty() && dst->open(0)) {
         dst->add(IClipboard::Format::FileList, manifest);
         dst->close();

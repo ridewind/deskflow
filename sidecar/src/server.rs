@@ -155,6 +155,29 @@ fn handle_control_client(
                 writer.flush()?;
                 continue;
             }
+            Ok(ServerControlRequest::ClipReadAndExportFiles) => {
+                let paths = read_clipboard_hdrop_paths();
+                let resp_json = if paths.is_empty() {
+                    serde_json::json!({ "ok": false, "error": "no CF_HDROP paths on user clipboard" })
+                } else {
+                    let manifest = file_hub.export_local_paths(&paths, "windows");
+                    eprintln!(
+                        "[sidecar-server] clip_read_and_export_files clip_id={} paths={} entries={}",
+                        manifest.clip_id,
+                        paths.len(),
+                        manifest.entries.len()
+                    );
+                    serde_json::json!({
+                        "ok": true,
+                        "manifest": manifest
+                    })
+                };
+                let mut out = resp_json.to_string();
+                out.push('\n');
+                writer.write_all(out.as_bytes())?;
+                writer.flush()?;
+                continue;
+            }
             Err(e) => ServerControlResponse {
                 ok: false,
                 transfer_id: 0,
@@ -323,4 +346,47 @@ fn handle_stream_client(mut stream: TcpStream, sessions: SessionMap) -> io::Resu
 
     let _ = write_frame(&mut stream, 0, 0, FRAME_FLAG_CLOSED, &[]);
     Ok(())
+}
+
+fn read_clipboard_hdrop_paths() -> Vec<String> {
+    use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
+    use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
+
+    const CF_HDROP: u32 = 15;
+    let mut paths = Vec::new();
+    unsafe {
+        let mut opened = false;
+        for _ in 0..5 {
+            if OpenClipboard(None).is_ok() {
+                opened = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        if !opened {
+            return paths;
+        }
+        if let Ok(handle) = GetClipboardData(CF_HDROP) {
+            if !handle.is_invalid() && !handle.0.is_null() {
+                let hdrop = HDROP(handle.0);
+                let count = DragQueryFileW(hdrop, 0xFFFF_FFFF, None);
+                for i in 0..count {
+                    let len = DragQueryFileW(hdrop, i, None);
+                    if len == 0 {
+                        continue;
+                    }
+                    let mut buf = vec![0u16; (len as usize) + 1];
+                    let copied = DragQueryFileW(hdrop, i, Some(&mut buf));
+                    if copied > 0 {
+                        let s = String::from_utf16_lossy(&buf[..copied as usize]);
+                        if !s.is_empty() {
+                            paths.push(s);
+                        }
+                    }
+                }
+            }
+        }
+        let _ = CloseClipboard();
+    }
+    paths
 }
