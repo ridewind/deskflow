@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{Shutdown, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -243,10 +243,18 @@ impl ReadCache {
     }
 }
 
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
 struct HubConnection {
     writer: Mutex<TcpStream>,
     pending: Mutex<HashMap<u64, mpsc::Sender<io::Result<Vec<u8>>>>>,
     next_req_id: AtomicU64,
+    last_rx_ms: AtomicU64,
     alive: AtomicBool,
 }
 
@@ -297,8 +305,11 @@ impl HubConnection {
         match rx.recv_timeout(Duration::from_secs(30)) {
             Ok(res) => res,
             Err(_) => {
-                let mut map = self.pending.lock().unwrap();
-                map.remove(&req_id);
+                {
+                    let mut map = self.pending.lock().unwrap();
+                    map.remove(&req_id);
+                }
+                self.close_all_pending();
                 Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     "file hub read timed out",
@@ -309,6 +320,9 @@ impl HubConnection {
 
     fn close_all_pending(&self) {
         self.alive.store(false, Ordering::Release);
+        if let Ok(w) = self.writer.lock() {
+            let _ = w.shutdown(Shutdown::Both);
+        }
         let mut map = self.pending.lock().unwrap();
         for (_, tx) in map.drain() {
             let _ = tx.send(Err(io::Error::new(
@@ -386,10 +400,13 @@ impl FileHub {
             if tgt.is_none() {
                 need_spawn = true;
             }
-            if tgt.as_deref() == Some(addr.as_str()) {
-                return;
-            }
             *tgt = Some(addr.clone());
+        }
+        // Deskflow client just completed handshake (e.g. after Windows wake from sleep):
+        // drop any potentially half-open/stale socket so the connector establishes a fresh one immediately.
+        if let Some(old) = self.active_conn.lock().unwrap().take() {
+            eprintln!("[file-hub] resetting existing connection on handshake to {addr}");
+            old.close_all_pending();
         }
         eprintln!("[file-hub] target set to {addr}");
         if need_spawn {
@@ -409,15 +426,20 @@ impl FileHub {
                         .map(|c| c.alive.load(Ordering::Acquire))
                         .unwrap_or(false);
                     if already_alive {
-                        std::thread::sleep(Duration::from_secs(2));
+                        std::thread::sleep(Duration::from_secs(1));
                         continue;
                     }
-                    match TcpStream::connect(&target) {
-                        Ok(sock) => {
+                    let connected = target
+                        .to_socket_addrs()
+                        .ok()
+                        .and_then(|mut it| it.next())
+                        .and_then(|sa| TcpStream::connect_timeout(&sa, Duration::from_secs(3)).ok());
+                    match connected {
+                        Some(sock) => {
                             eprintln!("[file-hub] connected to {target}");
                             hub.attach_stream(sock);
                         }
-                        Err(_) => {
+                        None => {
                             std::thread::sleep(Duration::from_secs(2));
                         }
                     }
@@ -428,6 +450,8 @@ impl FileHub {
 
     fn attach_stream(self: &Arc<Self>, stream: TcpStream) {
         let _ = stream.set_nodelay(true);
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(40)));
         let reader_stream = match stream.try_clone() {
             Ok(s) => s,
             Err(e) => {
@@ -440,6 +464,7 @@ impl FileHub {
             writer: Mutex::new(stream),
             pending: Mutex::new(HashMap::new()),
             next_req_id: AtomicU64::new(1),
+            last_rx_ms: AtomicU64::new(now_unix_ms()),
             alive: AtomicBool::new(true),
         });
 
@@ -450,12 +475,18 @@ impl FileHub {
             }
         }
 
-        // Keepalive ping thread
+        // Keepalive ping + liveness watchdog thread (detects half-open TCP after host sleep/wake)
         let ping_conn = conn.clone();
         std::thread::spawn(move || {
             while ping_conn.alive.load(Ordering::Acquire) {
-                std::thread::sleep(Duration::from_secs(15));
+                std::thread::sleep(Duration::from_secs(10));
                 if !ping_conn.alive.load(Ordering::Acquire) {
+                    break;
+                }
+                let idle_ms = now_unix_ms().saturating_sub(ping_conn.last_rx_ms.load(Ordering::Acquire));
+                if idle_ms > 35_000 {
+                    eprintln!("[file-hub] keepalive timed out ({idle_ms}ms without peer traffic), closing");
+                    ping_conn.close_all_pending();
                     break;
                 }
                 if ping_conn.send_frame(MSG_PING, &[]).is_err() {
@@ -480,6 +511,7 @@ impl FileHub {
     ) {
         let mut hdr = [0u8; 5];
         while stream.read_exact(&mut hdr).is_ok() {
+            conn.last_rx_ms.store(now_unix_ms(), Ordering::Release);
             let frame_len = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
             let msg_type = hdr[4];
             if frame_len == 0 || frame_len > MAX_RPC_CHUNK + 64 {
