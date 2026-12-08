@@ -998,6 +998,7 @@ std::string getWinTitleUtf8(HWND hwnd)
 struct VirtualWindowScanCtx
 {
   RECT virtualRect;
+  RECT physicalRect;
   const std::vector<uint64_t> *tracked;
   bool found = false;
   deskflow::DragWindowInfo info;
@@ -1012,12 +1013,20 @@ BOOL CALLBACK enumVirtualWindowsProc(HWND hwnd, LPARAM lParam)
   const LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
   const LONG_PTR exStyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
   if ((style & WS_CHILD) != 0 ||
-      (exStyle & (WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT)) != 0 ||
-      GetWindow(hwnd, GW_OWNER) != nullptr) {
+      (exStyle & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT)) != 0) {
     return TRUE;
   }
-  // Skip borderless untitled popup overlays (e.g., WeChat Alt+A screenshot overlay)
-  if ((style & WS_CAPTION) == 0 && GetWindowTextLengthW(hwnd) == 0) {
+  // Skip cloaked UWP/system background windows
+  DWORD cloaked = 0;
+  if (SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked != 0) {
+    return TRUE;
+  }
+  // Skip untitled borderless overlays and topmost overlays without caption/title (e.g. WeChat Alt+A screenshot)
+  const int titleLen = GetWindowTextLengthW(hwnd);
+  if ((style & WS_CAPTION) == 0 && titleLen == 0) {
+    return TRUE;
+  }
+  if ((exStyle & WS_EX_TOPMOST) != 0 && ((style & WS_CAPTION) == 0 || titleLen == 0)) {
     return TRUE;
   }
 
@@ -1050,11 +1059,19 @@ BOOL CALLBACK enumVirtualWindowsProc(HWND hwnd, LPARAM lParam)
     return TRUE;
   }
 
-  // Window must be confined to the virtual monitor (exclude multi-monitor full-desktop
-  // screenshot overlays such as WeChat Alt+A / Snipping Tool that span both displays).
-  constexpr int32_t kSlack = 24;
-  if (r.left < ctx->virtualRect.left - kSlack || r.top < ctx->virtualRect.top - kSlack ||
-      r.right > ctx->virtualRect.right + kSlack || r.bottom > ctx->virtualRect.bottom + kSlack) {
+  // Exclude multi-monitor full-desktop overlays (e.g. WeChat Alt+A / Snipping Tool) that
+  // exceed the virtual monitor dimensions or substantially overlap the physical desktop,
+  // while still catching normal windows that sit slightly off-edge on the virtual monitor.
+  const int32_t virtW = static_cast<int32_t>(ctx->virtualRect.right - ctx->virtualRect.left);
+  const int32_t virtH = static_cast<int32_t>(ctx->virtualRect.bottom - ctx->virtualRect.top);
+  if (w > virtW + 80 || h > virtH + 80) {
+    return TRUE;
+  }
+  const int32_t ovL = (std::max)(static_cast<int32_t>(r.left), static_cast<int32_t>(ctx->physicalRect.left));
+  const int32_t ovT = (std::max)(static_cast<int32_t>(r.top), static_cast<int32_t>(ctx->physicalRect.top));
+  const int32_t ovR = (std::min)(static_cast<int32_t>(r.right), static_cast<int32_t>(ctx->physicalRect.right));
+  const int32_t ovB = (std::min)(static_cast<int32_t>(r.bottom), static_cast<int32_t>(ctx->physicalRect.bottom));
+  if (ovR - ovL > 64 && ovB - ovT > 64) {
     return TRUE;
   }
   const int32_t cx = static_cast<int32_t>(r.left) + (w / 2);
@@ -1088,6 +1105,7 @@ bool MSWindowsComputer::findUntrackedVirtualMonitorWindow(
   }
   VirtualWindowScanCtx ctx{};
   ctx.virtualRect = m_virtualMonitorRect;
+  ctx.physicalRect = RECT{m_x, m_y, m_x + m_w, m_y + m_h};
   ctx.tracked = &trackedHwnds;
   EnumWindows(&enumVirtualWindowsProc, reinterpret_cast<LPARAM>(&ctx));
   if (ctx.found) {
