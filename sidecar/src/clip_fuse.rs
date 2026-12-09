@@ -405,4 +405,11 @@ impl FuseClipManager {
             .collect();
         Ok(abs_paths)
     }
+
+    pub fn unmount(&mut self) {
+        self.session = None;
+        let mp_str = self.mountpoint.to_string_lossy().to_string();
+        let _ = Command::new("fusermount3").args(["-uz", &mp_str]).output();
+        let _ = Command::new("fusermount").args(["-uz", &mp_str]).output();
+    }
 }

@@ -177,16 +177,21 @@ void Client::handshakeComplete()
   std::string serverHost = m_serverAddress.getAddress() != nullptr
       ? ARCH->addrToString(m_serverAddress.getAddress())
       : m_serverAddress.getHostname();
+  if (!serverHost.empty()) {
+    deskflow::WindowSidecarClient::setFileHubTarget(serverHost, 24821);
+  }
   std::thread([serverHost = std::move(serverHost)]() {
     if (deskflow::WindowSidecarClient::ensureSidecarRunning(false, 24811) && !serverHost.empty()) {
       QJsonObject req;
       req.insert("cmd", "file_hub_connect");
       req.insert("host", QString::fromStdString(serverHost));
       req.insert("port", 24821);
+      const std::string reqLine = QJsonDocument(req).toJson(QJsonDocument::Compact).toStdString();
       std::string reply;
-      deskflow::WindowSidecarClient::sendCommandAndReadReply(
-          24811, QJsonDocument(req).toJson(QJsonDocument::Compact).toStdString(), reply, 500
-      );
+      if (!deskflow::WindowSidecarClient::sendCommandAndReadReply(24811, reqLine, reply, 500)) {
+        LOG_WARN("ubuntu sidecar on 127.0.0.1:24811 unresponsive to file_hub_connect; restarting sidecar");
+        deskflow::WindowSidecarClient::restartSidecar(false, 24811);
+      }
     }
   }).detach();
 #endif

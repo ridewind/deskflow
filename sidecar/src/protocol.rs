@@ -79,6 +79,8 @@ pub enum ClientControlRequest {
     ClipMountRemote {
         manifest: crate::file_hub::ClipManifest,
     },
+    Ping,
+    Shutdown,
 }
 
 fn default_file_hub_port() -> u16 {

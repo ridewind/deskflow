@@ -863,7 +863,8 @@ pub fn run_client(control_addr: &str) -> io::Result<()> {
                         }
                         Ok(ClientControlRequest::ClipExportFiles { paths }) => {
                             let manifest = hub_bg.export_local_paths(&paths, "linux");
-                            eprintln!(
+                            let _ = writeln!(
+                                io::stderr(),
                                 "[sidecar-client] clip_export_files clip_id={} entries={}",
                                 manifest.clip_id,
                                 manifest.entries.len()
@@ -882,9 +883,14 @@ pub fn run_client(control_addr: &str) -> io::Result<()> {
                             }
                         }
                         Ok(ClientControlRequest::ClipMountRemote { manifest }) => {
-                            let resp_json = match fuse_bg.lock().unwrap().mount_remote_manifest(&manifest) {
+                            let mount_res = {
+                                let mut fm = fuse_bg.lock().unwrap_or_else(|e| e.into_inner());
+                                fm.mount_remote_manifest(&manifest)
+                            };
+                            let resp_json = match mount_res {
                                 Ok(paths) => {
-                                    eprintln!(
+                                    let _ = writeln!(
+                                        io::stderr(),
                                         "[sidecar-client] clip_mount_remote clip_id={} mounted {} top-level items",
                                         manifest.clip_id,
                                         paths.len()
@@ -895,7 +901,7 @@ pub fn run_client(control_addr: &str) -> io::Result<()> {
                                     })
                                 }
                                 Err(e) => {
-                                    eprintln!("[sidecar-client] clip_mount_remote failed: {e}");
+                                    let _ = writeln!(io::stderr(), "[sidecar-client] clip_mount_remote failed: {e}");
                                     serde_json::json!({
                                         "ok": false,
                                         "error": e
@@ -911,8 +917,30 @@ pub fn run_client(control_addr: &str) -> io::Result<()> {
                                 }
                             }
                         }
+                        Ok(ClientControlRequest::Ping) => {
+                            if let Some(ref w) = writer_clone {
+                                if let Ok(mut w2) = w.try_clone() {
+                                    let _ = w2.write_all(b"{\"ok\":true}\n");
+                                    let _ = w2.flush();
+                                }
+                            }
+                        }
+                        Ok(ClientControlRequest::Shutdown) => {
+                            let _ = writeln!(io::stderr(), "[sidecar-client] received shutdown command");
+                            if let Some(ref w) = writer_clone {
+                                if let Ok(mut w2) = w.try_clone() {
+                                    let _ = w2.write_all(b"{\"ok\":true}\n");
+                                    let _ = w2.flush();
+                                }
+                            }
+                            {
+                                let mut fm = fuse_bg.lock().unwrap_or_else(|e| e.into_inner());
+                                fm.unmount();
+                            }
+                            std::process::exit(0);
+                        }
                         Err(e) => {
-                            eprintln!("[sidecar-client] invalid control json: {e}");
+                            let _ = writeln!(io::stderr(), "[sidecar-client] invalid control json: {e}");
                         }
                     }
                 }

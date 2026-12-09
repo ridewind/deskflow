@@ -19,13 +19,18 @@
 #include <Windows.h>
 #else
 #include <arpa/inet.h>
+#include <cctype>
 #include <csignal>
+#include <fcntl.h>
+#include <fstream>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <vector>
 #endif
 
 namespace deskflow {
@@ -33,6 +38,9 @@ namespace deskflow {
 namespace {
 
 std::mutex g_sidecarProcMutex;
+std::mutex g_fileHubTargetMutex;
+std::string g_fileHubHost;
+uint16_t g_fileHubPort = 0;
 #ifdef _WIN32
 HANDLE g_managedSidecarProcess = nullptr;
 #else
@@ -241,6 +249,27 @@ bool WindowSidecarClient::ensureSidecarRunning(bool serverMode, uint16_t control
     return false;
   }
   if (pid == 0) {
+    // Deskflow's ArchMultithreadPosix blocks SIGTERM/SIGINT/SIGHUP in all threads;
+    // unblock them in the child so the sidecar responds cleanly to SIGTERM.
+    sigset_t emptySet;
+    sigemptyset(&emptySet);
+    ::sigprocmask(SIG_SETMASK, &emptySet, nullptr);
+    ::signal(SIGTERM, SIG_DFL);
+    ::signal(SIGINT, SIG_DFL);
+    ::signal(SIGHUP, SIG_DFL);
+
+    // Detach stdio from deskflow-core's QProcess pipe so restarting core never leaves
+    // the sidecar with a broken stderr pipe (which would cause EPIPE panics).
+    const int devNull = ::open("/dev/null", O_RDWR);
+    if (devNull >= 0) {
+      ::dup2(devNull, STDIN_FILENO);
+      ::dup2(devNull, STDOUT_FILENO);
+      ::dup2(devNull, STDERR_FILENO);
+      if (devNull > STDERR_FILENO) {
+        ::close(devNull);
+      }
+    }
+
     std::string binStr = sidecarBin.string();
     std::string modeArg = serverMode ? "server" : "client";
     char *const argv[] = {
@@ -257,17 +286,38 @@ bool WindowSidecarClient::ensureSidecarRunning(bool serverMode, uint16_t control
   LOG_INFO("auto-started bundled linux sidecar (pid=%d)", static_cast<int>(pid));
 #endif
 
-  for (int i = 0; i < 15; ++i) {
+  bool ready = false;
+  for (int i = 0; i < 25; ++i) {
     if (isPortListening(controlPort)) {
-      return true;
+      ready = true;
+      break;
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
   }
-  const bool ready = isPortListening(controlPort);
+  if (!ready) {
+    ready = isPortListening(controlPort);
+  }
   if (!ready) {
     LOG_WARN("sidecar started but control port 127.0.0.1:%u is not listening yet", controlPort);
+    return false;
   }
-  return ready;
+
+  if (!serverMode) {
+    std::string hubHost;
+    uint16_t hubPort = 0;
+    {
+      std::lock_guard<std::mutex> hubLock(g_fileHubTargetMutex);
+      hubHost = g_fileHubHost;
+      hubPort = g_fileHubPort;
+    }
+    if (!hubHost.empty() && hubPort > 0) {
+      std::string cmd = "{\"cmd\":\"file_hub_connect\",\"host\":\"" + hubHost + "\",\"port\":" +
+                        std::to_string(hubPort) + "}";
+      std::string reply;
+      sendCommandAndReadReply(controlPort, cmd, reply, 500);
+    }
+  }
+  return true;
 }
 
 void WindowSidecarClient::stopManagedSidecar()
@@ -282,13 +332,107 @@ void WindowSidecarClient::stopManagedSidecar()
   }
 #else
   if (g_managedSidecarPid > 0) {
-    ::kill(g_managedSidecarPid, SIGTERM);
+    const pid_t pid = g_managedSidecarPid;
+    ::kill(pid, SIGTERM);
     int status = 0;
-    ::waitpid(g_managedSidecarPid, &status, WNOHANG);
+    bool exited = false;
+    for (int i = 0; i < 25; ++i) {
+      if (::waitpid(pid, &status, WNOHANG) == pid) {
+        exited = true;
+        break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    if (!exited) {
+      ::kill(pid, SIGKILL);
+      ::waitpid(pid, &status, 0);
+    }
     g_managedSidecarPid = -1;
-    LOG_INFO("stopped managed linux sidecar");
+    LOG_INFO("stopped managed linux sidecar (pid=%d, forced=%d)", static_cast<int>(pid), exited ? 0 : 1);
   }
 #endif
+}
+
+void WindowSidecarClient::setFileHubTarget(const std::string &host, uint16_t port)
+{
+  std::lock_guard<std::mutex> lock(g_fileHubTargetMutex);
+  g_fileHubHost = host;
+  g_fileHubPort = port;
+}
+
+bool WindowSidecarClient::restartSidecar(bool serverMode, uint16_t controlPort)
+{
+  LOG_WARN("restarting sidecar on 127.0.0.1:%u (serverMode=%d)", controlPort, serverMode ? 1 : 0);
+  stopManagedSidecar();
+
+  if (isPortListening(controlPort)) {
+    std::string reply;
+    sendCommandAndReadReply(controlPort, "{\"cmd\":\"shutdown\"}", reply, 300);
+    for (int i = 0; i < 25 && isPortListening(controlPort); ++i) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+  }
+
+#if !defined(_WIN32) && !defined(__APPLE__)
+  if (isPortListening(controlPort)) {
+    // Terminate any orphaned deskflow-window-sidecar process owned by the current user
+    const uid_t myUid = ::getuid();
+    const pid_t myPid = ::getpid();
+    const std::string targetMode = serverMode ? "server" : "client";
+    std::vector<pid_t> orphanPids;
+
+    std::error_code ec;
+    for (const auto &entry : std::filesystem::directory_iterator("/proc", ec)) {
+      const std::string name = entry.path().filename().string();
+      if (name.empty() || !std::isdigit(static_cast<unsigned char>(name[0]))) {
+        continue;
+      }
+      pid_t pid = 0;
+      try {
+        pid = static_cast<pid_t>(std::stol(name));
+      } catch (...) {
+        continue;
+      }
+      if (pid <= 1 || pid == myPid) {
+        continue;
+      }
+      struct stat st{};
+      if (::stat(entry.path().c_str(), &st) != 0 || st.st_uid != myUid) {
+        continue;
+      }
+      std::ifstream cmdFile(entry.path() / "cmdline", std::ios::binary);
+      if (!cmdFile) {
+        continue;
+      }
+      std::string cmdline((std::istreambuf_iterator<char>(cmdFile)), std::istreambuf_iterator<char>());
+      if (cmdline.find("deskflow-window-sidecar") != std::string::npos &&
+          cmdline.find(targetMode) != std::string::npos) {
+        orphanPids.push_back(pid);
+      }
+    }
+
+    for (pid_t pid : orphanPids) {
+      LOG_WARN("terminating orphaned linux sidecar (pid=%d)", static_cast<int>(pid));
+      ::kill(pid, SIGTERM);
+    }
+    for (int i = 0; i < 20 && isPortListening(controlPort); ++i) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    if (isPortListening(controlPort)) {
+      for (pid_t pid : orphanPids) {
+        if (::kill(pid, 0) == 0) {
+          LOG_WARN("force-killing unresponsive orphaned linux sidecar (pid=%d)", static_cast<int>(pid));
+          ::kill(pid, SIGKILL);
+        }
+      }
+      for (int i = 0; i < 25 && isPortListening(controlPort); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+      }
+    }
+  }
+#endif
+
+  return ensureSidecarRunning(serverMode, controlPort);
 }
 
 WindowSidecarClient::~WindowSidecarClient()

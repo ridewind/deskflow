@@ -33,6 +33,12 @@ public:
   //! Terminate any sidecar child process spawned by ensureSidecarRunning()
   static void stopManagedSidecar();
 
+  //! Stop any managed or orphaned sidecar on controlPort and start a fresh instance
+  static bool restartSidecar(bool serverMode, uint16_t controlPort);
+
+  //! Remember remote FileHub target so restarted client sidecars reconnect automatically
+  static void setFileHubTarget(const std::string &host, uint16_t port);
+
   //! One-shot request/response on 127.0.0.1:\p port (used by Windows Server -> Sidecar server)
   static bool sendCommandAndReadReply(
       uint16_t port, const std::string &jsonLine, std::string &replyLine, int timeoutMs = 250
