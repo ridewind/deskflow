@@ -195,7 +195,7 @@ add_library(platform STATIC ${PLATFORM_SOURCES})
 
 target_link_libraries(platform PUBLIC client app ${libs})
 if(WIN32)
-  target_link_libraries(platform PRIVATE ole32 shell32 ws2_32)
+  target_link_libraries(platform PRIVATE ole32 shell32 ws2_32 dwmapi)
 endif()
 
 if(UNIX)

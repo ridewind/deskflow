@@ -31,6 +31,7 @@
 #include "platform/MSWindowsScreenSaver.h"
 
 #include <Shlobj.h>
+#include <dwmapi.h>
 #include <algorithm>
 #include <cctype>
 #include <cstdlib>
