@@ -460,6 +460,9 @@ void EiComputer::enter()
     // input and released again after a short idle, so this computer can DPMS-sleep
     // while the cursor sits here with no relayed activity.
     fakeMouseMove(m_cursorX, m_cursorY);
+  } else if (!m_isPrimary && !m_eiAbs && !m_eiPointer && m_portalRemoteDesktop) {
+    LOG_WARN("entered client computer with no active EI pointer device; requesting portal session reconnect");
+    m_portalRemoteDesktop->requestReconnect();
   } else if (m_isPrimary) {
     LOG_DEBUG("releasing input capture at x=%i y=%i", m_cursorX, m_cursorY);
     m_portalInputCapture->release(m_cursorX, m_cursorY);
@@ -1010,6 +1013,9 @@ void EiComputer::handleSystemEvent(const Event &)
           delete m_portalInputCapture;
           m_portalInputCapture = new PortalInputCapture(this, this->m_events);
         }
+      } else if (m_portalRemoteDesktop) {
+        LOG_WARN("client disconnected from EIS; requesting portal remote desktop reconnect");
+        m_portalRemoteDesktop->requestReconnect();
       }
       this->handlePortalSessionClosed();
       break;

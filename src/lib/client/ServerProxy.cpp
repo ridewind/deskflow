@@ -44,6 +44,7 @@ ServerProxy::ServerProxy(Client *client, deskflow::IStream *stream, IEventQueue 
   });
   m_events->addHandler(EventTypes::ClipboardSending, this, [this](const auto &e) {
     ClipboardChunk::send(m_stream, e.getDataObject());
+    resetKeepAliveAlarm();
   });
 
   // send heartbeat
@@ -95,6 +96,7 @@ void ServerProxy::handleData()
       switch ((this->*m_parser)(code)) {
         using enum ConnectionResult;
       case Okay:
+        resetKeepAliveAlarm();
         break;
 
       case Unknown:

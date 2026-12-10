@@ -184,7 +184,9 @@ TCPSocket::JobResult SecureSocket::doWrite()
   if (m_writeRetry) {
     bufferSize = m_writeRetrySize;
   } else {
-    bufferSize = m_outputBuffer.getSize();
+    static constexpr int kMaxTlsWriteSlice = 64 * 1024;
+    const int avail = static_cast<int>(m_outputBuffer.getSize());
+    bufferSize = avail > kMaxTlsWriteSlice ? kMaxTlsWriteSlice : avail;
     if (bufferSize != 0) {
       if (bufferSize > m_writeStaticBufferSize) {
         m_writeStaticBuffer = realloc(m_writeStaticBuffer, bufferSize);
@@ -355,6 +357,7 @@ void SecureSocket::initContext(bool server)
       m_ssl->m_context,
       SSL_OP_NO_SSLv2 | SSL_OP_NO_SSLv3 | SSL_OP_NO_TLSv1 | SSL_OP_NO_TLSv1_1 | SSL_OP_IGNORE_UNEXPECTED_EOF
   );
+  SSL_CTX_set_mode(m_ssl->m_context, SSL_MODE_ENABLE_PARTIAL_WRITE);
 
   if (m_ssl->m_context == nullptr) {
     SslLogger::logError();

@@ -14,6 +14,7 @@
 #include <libportal/portal.h>
 
 #include <QByteArray>
+#include <atomic>
 
 namespace deskflow {
 
@@ -24,6 +25,7 @@ public:
   ~PortalRemoteDesktop();
 
   void claimClipboard() const;
+  void requestReconnect();
 
 private:
   void glibThread(const void *);
@@ -35,6 +37,7 @@ private:
   void handleSelectionTransfer(XdpSession *session, const char *mimeType, uint32_t serial) const;
   void handleSelectionOwnerChanged(XdpSession *session, char **mimeTypes, gboolean isOwner) const;
   void reconnect(unsigned int timeout = 1000);
+  void teardownAndReconnect();
 
   static void handleSessionClosedCallback(XdpSession *session, gpointer data)
   {
@@ -68,6 +71,7 @@ private:
 
   /// The number of successful sessions we've had already
   guint m_sessionIteration = 0;
+  std::atomic<bool> m_reconnectPending{false};
 };
 
 } // namespace deskflow

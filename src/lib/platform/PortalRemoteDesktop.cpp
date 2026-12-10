@@ -74,11 +74,59 @@ void PortalRemoteDesktop::reconnect(unsigned int timeout)
     g_idle_add(initCallback, this);
 }
 
+void PortalRemoteDesktop::requestReconnect()
+{
+  bool expected = false;
+  if (!m_reconnectPending.compare_exchange_strong(expected, true)) {
+    return;
+  }
+  LOG_WARN("requesting portal remote desktop session reconnect");
+  g_idle_add(
+      [](gpointer data) -> gboolean {
+        static_cast<PortalRemoteDesktop *>(data)->teardownAndReconnect();
+        return G_SOURCE_REMOVE;
+      },
+      this
+  );
+}
+
+void PortalRemoteDesktop::teardownAndReconnect()
+{
+  if (m_session) {
+    if (m_sessionSignalId) {
+      g_signal_handler_disconnect(m_session, m_sessionSignalId);
+      m_sessionSignalId = 0;
+    }
+    if (m_selectionTransferSignalId) {
+      g_signal_handler_disconnect(m_session, m_selectionTransferSignalId);
+      m_selectionTransferSignalId = 0;
+    }
+    if (m_selectionOwnerChangedSignalId) {
+      g_signal_handler_disconnect(m_session, m_selectionOwnerChangedSignalId);
+      m_selectionOwnerChangedSignalId = 0;
+    }
+    xdp_session_close(m_session);
+    g_clear_object(&m_session);
+  }
+  m_events->addEvent(Event(EventTypes::EISessionClosed, m_computer->getEventTarget()));
+  reconnect(1000);
+}
+
 void PortalRemoteDesktop::handleSessionClosed(XdpSession *session)
 {
   LOG_ERR("portal remote desktop session was closed, reconnecting");
-  g_signal_handler_disconnect(session, m_sessionSignalId);
-  m_sessionSignalId = 0;
+  if (m_sessionSignalId) {
+    g_signal_handler_disconnect(session, m_sessionSignalId);
+    m_sessionSignalId = 0;
+  }
+  if (m_selectionTransferSignalId) {
+    g_signal_handler_disconnect(session, m_selectionTransferSignalId);
+    m_selectionTransferSignalId = 0;
+  }
+  if (m_selectionOwnerChangedSignalId) {
+    g_signal_handler_disconnect(session, m_selectionOwnerChangedSignalId);
+    m_selectionOwnerChangedSignalId = 0;
+  }
   m_events->addEvent(Event(EventTypes::EISessionClosed, m_computer->getEventTarget()));
 
   // gcc warning "Suspicious usage of 'sizeof(A*)'" can be ignored
@@ -92,7 +140,12 @@ void PortalRemoteDesktop::handleSessionStarted(GObject *object, GAsyncResult *re
   g_autoptr(GError) error = nullptr;
   auto session = XDP_SESSION(object);
   if (!xdp_session_start_finish(session, res, &error)) {
-    LOG_ERR("failed to start portal remote desktop session, quitting: %s", error->message);
+    if (m_sessionIteration > 1) {
+      LOG_WARN("failed to restart portal remote desktop session, retrying: %s", error ? error->message : "unknown");
+      teardownAndReconnect();
+      return;
+    }
+    LOG_ERR("failed to start portal remote desktop session, quitting: %s", error ? error->message : "unknown");
     g_main_loop_quit(m_glibMainLoop);
     m_events->addEvent(Event(EventTypes::Quit));
     return;
@@ -140,6 +193,11 @@ void PortalRemoteDesktop::handleSessionStarted(GObject *object, GAsyncResult *re
   auto fd = -1;
   fd = xdp_session_connect_to_eis(session, &error);
   if (fd < 0) {
+    if (m_sessionIteration > 1) {
+      LOG_WARN("failed to connect to EIS on portal reconnect, retrying");
+      teardownAndReconnect();
+      return;
+    }
     g_main_loop_quit(m_glibMainLoop);
     m_events->addEvent(Event(EventTypes::Quit));
     return;
@@ -198,6 +256,7 @@ void PortalRemoteDesktop::handleInitSession(GObject *object, GAsyncResult *res)
 
 gboolean PortalRemoteDesktop::initSession()
 {
+  m_reconnectPending.store(false);
   if (auto sessionToken = Settings::value(Settings::Client::XdpRestoreToken).toByteArray(); !sessionToken.isEmpty()) {
     free(m_sessionRestoreToken);
     m_sessionRestoreToken = strdup(sessionToken.data());
