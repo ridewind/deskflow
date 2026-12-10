@@ -512,7 +512,7 @@ void Server::scanVirtualMonitorWindows()
     }
   }
 
-  if (targetClient != nullptr) {
+  if (targetClient != nullptr && !m_transferredWindows.empty()) {
     LOG_INFO(
         "detected newly opened window on virtual monitor: hwnd=0x%llx title=\"%s\", auto-syncing to \"%s\"",
         static_cast<unsigned long long>(info.hwnd), info.title.c_str(), targetClient->getName().c_str()
@@ -520,8 +520,8 @@ void Server::scanVirtualMonitorWindows()
     startWindowTransferToClient(targetClient, info, 80, 300, false);
   } else {
     LOG_INFO(
-        "detected untracked window on virtual monitor with no client connected: hwnd=0x%llx, restoring to primary",
-        static_cast<unsigned long long>(info.hwnd)
+        "detected stray window on virtual monitor (activeTransfers=%zu): hwnd=0x%llx title=\"%s\", restoring to primary",
+        m_transferredWindows.size(), static_cast<unsigned long long>(info.hwnd), info.title.c_str()
     );
     m_primaryClient->restoreWindowFromVirtualMonitor(info.hwnd);
   }
@@ -1738,6 +1738,14 @@ void Server::onKeyDown(KeyID id, KeyModifierMask mask, KeyButton button, const s
 {
   LOG_VERBOSE("onKeyDown id=%d mask=0x%04x button=0x%04x lang=%s", id, mask, button, lang.c_str());
   assert(m_active != nullptr);
+
+  // Global recall shortcut: Ctrl+Alt+Shift+R recalls all transferred windows back to the primary monitor
+  if ((id == 'r' || id == 'R') && (mask & KeyModifierControl) != 0 && (mask & KeyModifierAlt) != 0 &&
+      (mask & KeyModifierShift) != 0) {
+    LOG_INFO("global recall hotkey (Ctrl+Alt+Shift+R) triggered, restoring %zu transferred window(s)", m_transferredWindows.size());
+    restoreTransferredWindows("");
+    return;
+  }
 
   // relay
   if (!m_keyboardBroadcasting && IKeyState::KeyInfo::isDefault(computers)) {

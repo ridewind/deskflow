@@ -264,6 +264,7 @@ void MSWindowsComputer::enter()
     nextMark();
 
     m_primaryKeyDownList.clear();
+    m_lastProxyInputMs = 0;
   } else {
     // Entering a secondary computer. Ensure that no screensaver is active
     // and that the computer is not in powersave mode.
@@ -1143,6 +1144,9 @@ bool MSWindowsComputer::injectWindowInput(
   }
 
   if (eventType == "mouse_move") {
+    if (m_isOnComputer) {
+      return false;
+    }
     const int32_t relX = obj.value("x").toInt();
     const int32_t relY = obj.value("y").toInt();
     m_proxyCursorX = baseX + relX;
@@ -1153,6 +1157,9 @@ bool MSWindowsComputer::injectWindowInput(
   }
 
   if (eventType == "mouse_button") {
+    if (m_isOnComputer) {
+      return false;
+    }
     const int32_t relX = obj.value("x").toInt();
     const int32_t relY = obj.value("y").toInt();
     const int button = obj.value("button").toInt();
@@ -1197,6 +1204,9 @@ bool MSWindowsComputer::injectWindowInput(
   }
 
   if (eventType == "mouse_wheel") {
+    if (m_isOnComputer) {
+      return false;
+    }
     const int32_t relX = obj.value("x").toInt();
     const int32_t relY = obj.value("y").toInt();
     const int32_t dx = obj.value("dx").toInt();
@@ -1888,6 +1898,17 @@ bool MSWindowsComputer::onMouseMove(int32_t mx, int32_t my)
   saveMousePosition(mx, my);
 
   if (m_isOnComputer) {
+    if (m_isPrimary && m_hasVirtualMonitor &&
+        m_xCursor >= m_virtualMonitorRect.left && m_xCursor < m_virtualMonitorRect.right &&
+        m_yCursor >= m_virtualMonitorRect.top && m_yCursor < m_virtualMonitorRect.bottom) {
+      LOG_WARN(
+          "rescued trapped cursor from virtual monitor (%d,%d) back to primary center (%d,%d)", m_xCursor, m_yCursor,
+          m_xCenter, m_yCenter
+      );
+      warpCursorNoFlush(m_xCenter, m_yCenter);
+      saveMousePosition(m_xCenter, m_yCenter);
+      return true;
+    }
     // motion on primary computer
     sendEvent(EventTypes::PrimaryComputerMotionOnPrimary, MotionInfo::alloc(m_xCursor, m_yCursor));
   } else {
