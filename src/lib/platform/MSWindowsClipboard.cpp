@@ -21,6 +21,7 @@
 #include <QJsonObject>
 #include <QString>
 
+#include <iterator>
 #include <shellapi.h>
 
 //
@@ -134,8 +135,8 @@ bool MSWindowsClipboard::open(Time time) const
   // The clipboard is a global mutex on Windows. We aren't always going to
   // get the lock on the first try, so try a few times before giving up.
   // Based on Chromium's ScopedClipboard::Acquire() retry loop.
-  static const int kMaxRetries = 5;
-  static const int kRetryDelayMs = 5;
+  static constexpr int kRetryDelaysMs[] = {5, 10, 15, 20, 25, 30, 30, 30, 30};
+  static constexpr int kMaxRetries = static_cast<int>(std::size(kRetryDelaysMs)) + 1;
 
   for (int i = 0; i < kMaxRetries; ++i) {
     if (OpenClipboard(m_window)) {
@@ -146,7 +147,7 @@ bool MSWindowsClipboard::open(Time time) const
 
     if (i < kMaxRetries - 1) {
       LOG_DEBUG("failed to open clipboard (attempt %d/%d, error=%d), retrying", i + 1, kMaxRetries, GetLastError());
-      Sleep(kRetryDelayMs);
+      Sleep(kRetryDelaysMs[i]);
     }
   }
 

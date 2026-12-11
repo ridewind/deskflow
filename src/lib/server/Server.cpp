@@ -175,6 +175,9 @@ Server::~Server()
 #ifdef _WIN32
   deskflow::WindowSidecarClient::stopManagedSidecar();
 #endif
+  for (ClipboardID id = 0; id < kClipboardEnd; ++id) {
+    cancelPrimaryClipboardPush(id);
+  }
   // remove event handlers and timers
   using enum EventTypes;
   m_events->removeHandler(KeyStateKeyDown, m_inputFilter);
@@ -1409,10 +1412,39 @@ void Server::handleClipboardGrabbed(const Event &event, BaseClientProxy *grabber
     }
   }
 
-  if (grabber == m_primaryClient && m_active != m_primaryClient) {
-    LOG_DEBUG("clipboard grabbed while active computer was changed, resending clipboard data");
-    onClipboardChanged(m_primaryClient, info->m_id, clipboard.m_clipboardSeqNum);
+  if (grabber == m_primaryClient) {
+    // Push-on-Copy with 60ms debounce: coalesce multi-format writes and push to remote clients immediately
+    schedulePrimaryClipboardPush(info->m_id);
+  } else {
+    cancelPrimaryClipboardPush(info->m_id);
   }
+}
+
+void Server::cancelPrimaryClipboardPush(ClipboardID id)
+{
+  if (id >= kClipboardEnd) {
+    return;
+  }
+  if (m_clipboardPushTimer[id] != nullptr) {
+    m_events->removeHandler(EventTypes::Timer, m_clipboardPushTimer[id]);
+    m_events->deleteTimer(m_clipboardPushTimer[id]);
+    m_clipboardPushTimer[id] = nullptr;
+  }
+}
+
+void Server::schedulePrimaryClipboardPush(ClipboardID id)
+{
+  if (id >= kClipboardEnd) {
+    return;
+  }
+  cancelPrimaryClipboardPush(id);
+  m_clipboardPushTimer[id] = m_events->newOneShotTimer(0.06, nullptr);
+  m_events->addHandler(EventTypes::Timer, m_clipboardPushTimer[id], [this, id](const auto &) {
+    cancelPrimaryClipboardPush(id);
+    if (m_primaryClient != nullptr && m_clipboards[id].m_clipboardOwner == getName(m_primaryClient)) {
+      onClipboardChanged(m_primaryClient, id, m_clipboards[id].m_clipboardSeqNum);
+    }
+  });
 }
 
 void Server::handleClipboardChanged(const Event &event, BaseClientProxy *client)
@@ -1641,6 +1673,9 @@ void Server::handleLockCursorToComputerEvent(const Event &event)
 
 void Server::onClipboardChanged(const BaseClientProxy *sender, ClipboardID id, uint32_t seqNum)
 {
+  if (sender == m_primaryClient) {
+    cancelPrimaryClipboardPush(id);
+  }
   ClipboardInfo &clipboard = m_clipboards[id];
 
   // ignore update if sequence number is old
@@ -1649,8 +1684,12 @@ void Server::onClipboardChanged(const BaseClientProxy *sender, ClipboardID id, u
     return;
   }
 
-  // should be the expected client
-  assert(sender == m_clients.find(clipboard.m_clipboardOwner)->second);
+  // verify sender still owns the clipboard (avoid assert crash on async race)
+  const auto ownerIt = m_clients.find(clipboard.m_clipboardOwner);
+  if (ownerIt == m_clients.end() || ownerIt->second != sender) {
+    LOG_DEBUG("ignored computer \"%s\" update of clipboard %d (no longer owner)", getName(sender).c_str(), id);
+    return;
+  }
 
   // get data
   sender->getClipboard(id, &clipboard.m_clipboard);
@@ -1667,18 +1706,38 @@ void Server::onClipboardChanged(const BaseClientProxy *sender, ClipboardID id, u
     return;
   }
 
+  // content-hash echo suppression: ignore immediate bounce-back of identical content from another peer
+  uint64_t hash = 14695981039346656037ULL;
+  for (unsigned char c : data) {
+    hash ^= static_cast<uint64_t>(c);
+    hash *= 1099511628211ULL;
+  }
+  const auto now = std::chrono::steady_clock::now();
+  const auto elapsedMs =
+      std::chrono::duration_cast<std::chrono::milliseconds>(now - m_lastSyncedClipboardTime[id]).count();
+  if (m_lastSyncedClipboardHash[id] != 0 && hash == m_lastSyncedClipboardHash[id] &&
+      m_lastSyncedClipboardSender[id] != sender && elapsedMs < 1500) {
+    LOG_DEBUG("ignored echo clipboard %d from \"%s\" (same content hash)", id, getName(sender).c_str());
+    return;
+  }
+
   // got new data
   LOG_INFO("computer \"%s\" updated clipboard %d", clipboard.m_clipboardOwner.c_str(), id);
   clipboard.m_clipboardData = data;
+  m_lastSyncedClipboardHash[id] = hash;
+  m_lastSyncedClipboardSender[id] = sender;
+  m_lastSyncedClipboardTime[id] = now;
 
-  // tell all clients except the sender that the clipboard is dirty
+  // Push-on-Copy: immediately push the updated clipboard to all other connected computers
   for (ClientList::const_iterator index = m_clients.begin(); index != m_clients.end(); ++index) {
     BaseClientProxy *client = index->second;
-    client->setClipboardDirty(id, client != sender);
+    if (client == sender) {
+      client->setClipboardDirty(id, false);
+    } else if (client != nullptr) {
+      client->setClipboardDirty(id, true);
+      client->setClipboard(id, &clipboard.m_clipboard);
+    }
   }
-
-  // send the new clipboard to the active computer
-  m_active->setClipboard(id, &clipboard.m_clipboard);
 }
 
 void Server::onScreensaver(bool activated)

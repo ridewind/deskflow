@@ -79,6 +79,9 @@ Client::~Client()
   m_events->removeHandler(EventTypes::ComputerSuspend, getEventTarget());
   m_events->removeHandler(EventTypes::ComputerResume, getEventTarget());
 
+  for (ClipboardID id = 0; id < kClipboardEnd; ++id) {
+    cancelClipboardPush(id);
+  }
   cleanupTimer();
   cleanupComputer();
   cleanupConnecting();
@@ -202,6 +205,16 @@ void Client::handshakeComplete()
 }
 
 namespace {
+uint64_t fnv1a64Clipboard(const std::string &data)
+{
+  uint64_t h = 14695981039346656037ULL;
+  for (unsigned char c : data) {
+    h ^= static_cast<uint64_t>(c);
+    h *= 1099511628211ULL;
+  }
+  return h;
+}
+
 class SidecarInputEventData : public EventData
 {
 public:
@@ -332,8 +345,9 @@ bool Client::leave()
   m_computer->leave();
 
   if (m_enableClipboard) {
-    // send clipboards that we own and that have changed
+    // flush any clipboards still pending debounce
     for (ClipboardID id = 0; id < kClipboardEnd; ++id) {
+      cancelClipboardPush(id);
       if (m_ownClipboard[id]) {
         sendClipboard(id);
       }
@@ -345,6 +359,15 @@ bool Client::leave()
 
 void Client::setClipboard(ClipboardID id, const IClipboard *clipboard)
 {
+  cancelClipboardPush(id);
+  if (clipboard != nullptr) {
+    Clipboard copy;
+    Clipboard::copy(&copy, clipboard);
+    const std::string marshalled = copy.marshall();
+    m_lastRemoteClipboardHash[id] = fnv1a64Clipboard(marshalled);
+    m_lastRemoteClipboardTime[id] = std::chrono::steady_clock::now();
+    m_dataClipboard[id] = marshalled;
+  }
   m_computer->setClipboard(id, clipboard);
   m_ownClipboard[id] = false;
   m_sentClipboard[id] = false;
@@ -494,6 +517,16 @@ void Client::sendClipboard(ClipboardID id)
 
     // save new time
     m_timeClipboard[id] = clipboard.getTime();
+    const uint64_t hash = fnv1a64Clipboard(data);
+    const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                               std::chrono::steady_clock::now() - m_lastRemoteClipboardTime[id]
+                           )
+                               .count();
+    if (m_lastRemoteClipboardHash[id] != 0 && hash == m_lastRemoteClipboardHash[id] && elapsedMs < 1500) {
+      LOG_DEBUG("ignored echo clipboard %d on client (same content hash)", id);
+      m_sentClipboard[id] = true;
+      return;
+    }
     // save and send data if different or not yet sent
     if (!m_sentClipboard[id] || data != m_dataClipboard[id]) {
       m_sentClipboard[id] = true;
@@ -761,11 +794,35 @@ void Client::handleClipboardGrabbed(const Event &event)
   m_sentClipboard[info->m_id] = false;
   m_timeClipboard[info->m_id] = 0;
 
-  // if we're not the active computer then send the clipboard now,
-  // otherwise we'll wait until we leave.
-  if (!m_active) {
-    sendClipboard(info->m_id);
+  // Push-on-Copy with 60ms debounce so clipboard is already synced before the cursor crosses screens
+  scheduleClipboardPush(info->m_id);
+}
+
+void Client::cancelClipboardPush(ClipboardID id)
+{
+  if (id >= kClipboardEnd) {
+    return;
   }
+  if (m_clipboardPushTimer[id] != nullptr) {
+    m_events->removeHandler(EventTypes::Timer, m_clipboardPushTimer[id]);
+    m_events->deleteTimer(m_clipboardPushTimer[id]);
+    m_clipboardPushTimer[id] = nullptr;
+  }
+}
+
+void Client::scheduleClipboardPush(ClipboardID id)
+{
+  if (id >= kClipboardEnd) {
+    return;
+  }
+  cancelClipboardPush(id);
+  m_clipboardPushTimer[id] = m_events->newOneShotTimer(0.06, nullptr);
+  m_events->addHandler(EventTypes::Timer, m_clipboardPushTimer[id], [this, id](const auto &) {
+    cancelClipboardPush(id);
+    if (m_ready && m_server != nullptr && m_ownClipboard[id] && !m_sentClipboard[id]) {
+      sendClipboard(id);
+    }
+  });
 }
 
 void Client::handleHello()

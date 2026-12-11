@@ -19,6 +19,8 @@
 #include "server/Config.h"
 
 #include <climits>
+#include <chrono>
+#include <cstdint>
 #include <map>
 #include <set>
 #include <vector>
@@ -489,4 +491,10 @@ private:
   uint32_t m_nextWindowTransferId = 1;
   std::map<uint32_t, TransferredWindow> m_transferredWindows;
   EventQueueTimer *m_virtualMonitorScanTimer = nullptr;
+  void schedulePrimaryClipboardPush(ClipboardID id);
+  void cancelPrimaryClipboardPush(ClipboardID id);
+  EventQueueTimer *m_clipboardPushTimer[kClipboardEnd] = {};
+  uint64_t m_lastSyncedClipboardHash[kClipboardEnd] = {};
+  const BaseClientProxy *m_lastSyncedClipboardSender[kClipboardEnd] = {};
+  std::chrono::steady_clock::time_point m_lastSyncedClipboardTime[kClipboardEnd] = {};
 };

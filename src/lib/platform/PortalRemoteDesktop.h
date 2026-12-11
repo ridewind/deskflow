@@ -38,6 +38,7 @@ private:
   void handleSelectionOwnerChanged(XdpSession *session, char **mimeTypes, gboolean isOwner) const;
   void reconnect(unsigned int timeout = 1000);
   void teardownAndReconnect();
+  void cancelClipboardRetry() const;
 
   static void handleSessionClosedCallback(XdpSession *session, gpointer data)
   {
@@ -72,6 +73,8 @@ private:
   /// The number of successful sessions we've had already
   guint m_sessionIteration = 0;
   std::atomic<bool> m_reconnectPending{false};
+  mutable guint m_clipboardRetrySourceId = 0;
+  mutable char **m_pendingRetryMimes = nullptr;
 };
 
 } // namespace deskflow

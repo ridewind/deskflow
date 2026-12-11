@@ -46,6 +46,7 @@ PortalRemoteDesktop::~PortalRemoteDesktop()
     m_glibMainLoop = nullptr;
   }
 
+  cancelClipboardRetry();
   if (m_sessionSignalId)
     g_signal_handler_disconnect(m_session, m_sessionSignalId);
   if (m_selectionTransferSignalId)
@@ -90,8 +91,21 @@ void PortalRemoteDesktop::requestReconnect()
   );
 }
 
+void PortalRemoteDesktop::cancelClipboardRetry() const
+{
+  if (m_clipboardRetrySourceId) {
+    g_source_remove(m_clipboardRetrySourceId);
+    m_clipboardRetrySourceId = 0;
+  }
+  if (m_pendingRetryMimes) {
+    g_strfreev(m_pendingRetryMimes);
+    m_pendingRetryMimes = nullptr;
+  }
+}
+
 void PortalRemoteDesktop::teardownAndReconnect()
 {
+  cancelClipboardRetry();
   if (m_session) {
     if (m_sessionSignalId) {
       g_signal_handler_disconnect(m_session, m_sessionSignalId);
@@ -115,6 +129,7 @@ void PortalRemoteDesktop::teardownAndReconnect()
 void PortalRemoteDesktop::handleSessionClosed(XdpSession *session)
 {
   LOG_ERR("portal remote desktop session was closed, reconnecting");
+  cancelClipboardRetry();
   if (m_sessionSignalId) {
     g_signal_handler_disconnect(session, m_sessionSignalId);
     m_sessionSignalId = 0;
@@ -315,14 +330,41 @@ void PortalRemoteDesktop::handleSelectionTransfer(XdpSession *session, const cha
 void PortalRemoteDesktop::handleSelectionOwnerChanged(XdpSession *session, char **mimeTypes, gboolean isOwner) const
 {
 #ifdef HAVE_LIBPORTAL_CLIPBOARD
+  cancelClipboardRetry();
   if (isOwner) {
     LOG_DEBUG("portal remote desktop selection owner changed, we own it, ignoring");
     return;
   }
 
   const qint64 maxBytes = static_cast<qint64>(m_computer->maximumClipboardSize()) * 1024;
-  if (PortalClipboard::readSelectionIntoCache(m_computer->getClipboardCache(), session, mimeTypes, maxBytes))
+  if (PortalClipboard::readSelectionIntoCache(m_computer->getClipboardCache(), session, mimeTypes, maxBytes)) {
     m_computer->sendClipboardEvent(EventTypes::ClipboardGrabbed, kClipboardClipboard);
+  } else if (mimeTypes && mimeTypes[0] && PortalClipboard::pickSupportedMime(mimeTypes)) {
+    // Some Wayland/Electron apps announce selection ownership before their data pipe is ready;
+    // retry once after 80ms without blocking the GLib main loop.
+    m_pendingRetryMimes = g_strdupv(mimeTypes);
+    m_clipboardRetrySourceId = g_timeout_add(
+        80,
+        [](gpointer data) -> gboolean {
+          auto *self = static_cast<const PortalRemoteDesktop *>(data);
+          self->m_clipboardRetrySourceId = 0;
+          char **mimes = self->m_pendingRetryMimes;
+          self->m_pendingRetryMimes = nullptr;
+          if (self->m_session && mimes && !xdp_session_is_selection_owned_by_session(self->m_session)) {
+            const qint64 retryMaxBytes = static_cast<qint64>(self->m_computer->maximumClipboardSize()) * 1024;
+            if (PortalClipboard::readSelectionIntoCache(
+                    self->m_computer->getClipboardCache(), self->m_session, mimes, retryMaxBytes
+                )) {
+              LOG_DEBUG("portal clipboard retry succeeded after 80ms");
+              self->m_computer->sendClipboardEvent(EventTypes::ClipboardGrabbed, kClipboardClipboard);
+            }
+          }
+          g_strfreev(mimes);
+          return G_SOURCE_REMOVE;
+        },
+        const_cast<PortalRemoteDesktop *>(this)
+    );
+  }
 #else
   (void)session;
   (void)mimeTypes;

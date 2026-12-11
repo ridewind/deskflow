@@ -18,6 +18,8 @@
 #include "net/NetworkAddress.h"
 
 #include <climits>
+#include <chrono>
+#include <cstdint>
 #include <string>
 
 class Event;
@@ -250,4 +252,9 @@ private:
   size_t m_maximumClipboardSize = INT_MAX;
   size_t m_resolvedAddressesCount = 0;
   deskflow::WindowSidecarClient m_sidecarClient;
+  void scheduleClipboardPush(ClipboardID id);
+  void cancelClipboardPush(ClipboardID id);
+  EventQueueTimer *m_clipboardPushTimer[kClipboardEnd] = {};
+  uint64_t m_lastRemoteClipboardHash[kClipboardEnd] = {};
+  std::chrono::steady_clock::time_point m_lastRemoteClipboardTime[kClipboardEnd] = {};
 };
