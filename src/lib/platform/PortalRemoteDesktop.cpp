@@ -47,6 +47,7 @@ PortalRemoteDesktop::~PortalRemoteDesktop()
   }
 
   cancelClipboardRetry();
+  cancelClaimRetry();
   if (m_sessionSignalId)
     g_signal_handler_disconnect(m_session, m_sessionSignalId);
   if (m_selectionTransferSignalId)
@@ -103,9 +104,18 @@ void PortalRemoteDesktop::cancelClipboardRetry() const
   }
 }
 
+void PortalRemoteDesktop::cancelClaimRetry() const
+{
+  if (m_claimRetrySourceId) {
+    g_source_remove(m_claimRetrySourceId);
+    m_claimRetrySourceId = 0;
+  }
+}
+
 void PortalRemoteDesktop::teardownAndReconnect()
 {
   cancelClipboardRetry();
+  cancelClaimRetry();
   if (m_session) {
     if (m_sessionSignalId) {
       g_signal_handler_disconnect(m_session, m_sessionSignalId);
@@ -221,6 +231,11 @@ void PortalRemoteDesktop::handleSessionStarted(GObject *object, GAsyncResult *re
   // Socket ownership is transferred to the EiComputer
   m_events->addEvent(Event(EventTypes::EIConnected, m_computer->getEventTarget(), EiComputer::EiConnectInfo::alloc(fd))
   );
+
+  if (m_claimPending.load()) {
+    m_claimRetryCount = 0;
+    performClaimClipboard();
+  }
 }
 
 void PortalRemoteDesktop::handleInitSession(GObject *object, GAsyncResult *res)
@@ -304,14 +319,54 @@ void PortalRemoteDesktop::glibThread(const void *)
 void PortalRemoteDesktop::claimClipboard() const
 {
 #ifdef HAVE_LIBPORTAL_CLIPBOARD
-  if (!m_session) {
-    LOG_DEBUG("portal remote desktop clipboard claim deferred, no session yet");
+  // Dispatch off the Deskflow/EI input thread onto the GLib thread that owns m_session.
+  m_claimPending.store(true);
+  bool expected = false;
+  if (m_claimIdleQueued.compare_exchange_strong(expected, true)) {
+    g_idle_add(
+        [](gpointer data) -> gboolean {
+          auto *self = static_cast<const PortalRemoteDesktop *>(data);
+          self->m_claimIdleQueued.store(false);
+          if (self->m_claimPending.load()) {
+            self->m_claimRetryCount = 0;
+            self->performClaimClipboard();
+          }
+          return G_SOURCE_REMOVE;
+        },
+        const_cast<PortalRemoteDesktop *>(this)
+    );
+  }
+#endif
+}
+
+void PortalRemoteDesktop::performClaimClipboard() const
+{
+#ifdef HAVE_LIBPORTAL_CLIPBOARD
+  cancelClaimRetry();
+  if (!m_session || !xdp_session_is_clipboard_enabled(m_session)) {
+    LOG_DEBUG(
+        "portal remote desktop clipboard claim deferred (%s), scheduling retry (%d/10)",
+        !m_session ? "no session yet" : "clipboard not enabled yet", m_claimRetryCount + 1
+    );
+    if (m_claimRetryCount < 10) {
+      ++m_claimRetryCount;
+      m_claimRetrySourceId = g_timeout_add(
+          250,
+          [](gpointer data) -> gboolean {
+            auto *self = static_cast<const PortalRemoteDesktop *>(data);
+            self->m_claimRetrySourceId = 0;
+            if (self->m_claimPending.load()) {
+              self->performClaimClipboard();
+            }
+            return G_SOURCE_REMOVE;
+          },
+          const_cast<PortalRemoteDesktop *>(this)
+      );
+    }
     return;
   }
-  if (!xdp_session_is_clipboard_enabled(m_session)) {
-    LOG_DEBUG("portal remote desktop clipboard not enabled on session, cannot claim");
-    return;
-  }
+  m_claimPending.store(false);
+  m_claimRetryCount = 0;
   PortalClipboard::claimOwnership(m_computer->getClipboardCache(), m_session);
 #endif
 }

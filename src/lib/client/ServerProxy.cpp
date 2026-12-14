@@ -53,9 +53,35 @@ ServerProxy::ServerProxy(Client *client, deskflow::IStream *stream, IEventQueue 
 
 ServerProxy::~ServerProxy()
 {
+  stopClipboardDrainTimer();
+  m_outboundClipboardQueue.clear();
   setKeepAliveRate(-1.0);
   m_events->removeHandler(EventTypes::StreamInputReady, m_stream->getEventTarget());
   m_events->removeHandler(EventTypes::ClipboardSending, this);
+}
+
+void ServerProxy::stopClipboardDrainTimer()
+{
+  if (m_clipboardDrainTimer != nullptr) {
+    m_events->removeHandler(EventTypes::Timer, m_clipboardDrainTimer);
+    m_events->deleteTimer(m_clipboardDrainTimer);
+    m_clipboardDrainTimer = nullptr;
+  }
+}
+
+void ServerProxy::drainNextClipboardChunk()
+{
+  if (m_outboundClipboardQueue.empty()) {
+    stopClipboardDrainTimer();
+    return;
+  }
+  OutboundClipboardChunk chunk = std::move(m_outboundClipboardQueue.front());
+  m_outboundClipboardQueue.pop_front();
+  ProtocolUtil::writef(m_stream, kMsgDClipboard, chunk.id, chunk.sequence, chunk.mark, &chunk.data);
+  resetKeepAliveAlarm();
+  if (m_outboundClipboardQueue.empty()) {
+    stopClipboardDrainTimer();
+  }
 }
 
 void ServerProxy::resetKeepAliveAlarm()
@@ -367,9 +393,33 @@ bool ServerProxy::onGrabClipboard(ClipboardID id)
 void ServerProxy::onClipboardChanged(ClipboardID id, const IClipboard *clipboard)
 {
   std::string data = IClipboard::marshall(clipboard);
-  LOG_DEBUG("sending clipboard %d seqnum=%d", id, m_seqNum);
+  const size_t size = data.size();
+  LOG_DEBUG("sending clipboard %d seqnum=%d size=%zu", id, m_seqNum, size);
 
-  StreamChunker::sendClipboard(data, data.size(), id, m_seqNum, m_events, this);
+  static constexpr size_t kPacedChunkSize = 64 * 1024;
+  if (size <= kPacedChunkSize) {
+    StreamChunker::sendClipboard(data, size, id, m_seqNum, m_events, this);
+  } else {
+    stopClipboardDrainTimer();
+    m_outboundClipboardQueue.clear();
+    m_outboundClipboardQueue.push_back(
+        OutboundClipboardChunk{id, m_seqNum, ChunkType::DataStart, std::to_string(size)}
+    );
+    for (size_t offset = 0; offset < size; offset += kPacedChunkSize) {
+      const size_t chunkLen = (size - offset) < kPacedChunkSize ? (size - offset) : kPacedChunkSize;
+      m_outboundClipboardQueue.push_back(
+          OutboundClipboardChunk{id, m_seqNum, ChunkType::DataChunk, data.substr(offset, chunkLen)}
+      );
+    }
+    m_outboundClipboardQueue.push_back(OutboundClipboardChunk{id, m_seqNum, ChunkType::DataEnd, {}});
+    drainNextClipboardChunk();
+    if (!m_outboundClipboardQueue.empty()) {
+      m_clipboardDrainTimer = m_events->newTimer(0.004, nullptr);
+      m_events->addHandler(EventTypes::Timer, m_clipboardDrainTimer, [this](const auto &) {
+        drainNextClipboardChunk();
+      });
+    }
+  }
 }
 
 void ServerProxy::flushCompressedMouse()

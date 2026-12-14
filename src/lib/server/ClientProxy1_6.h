@@ -9,10 +9,13 @@
 #include "deskflow/ClipboardChunk.h"
 #include "server/ClientProxy1_5.h"
 
+#include <cstdint>
+#include <deque>
 #include <string>
 
 class Server;
 class IEventQueue;
+class EventQueueTimer;
 
 //! Proxy for client implementing protocol version 1.6
 class ClientProxy1_6 : public ClientProxy1_5
@@ -25,7 +28,19 @@ public:
   bool recvClipboard() override;
 
 private:
+  struct OutboundClipboardChunk
+  {
+    ClipboardID id = 0;
+    uint32_t sequence = 0;
+    uint8_t mark = 0;
+    std::string data;
+  };
+  void stopClipboardDrainTimer();
+  void drainNextClipboardChunk();
+
   IEventQueue *m_events;
   std::string m_clipboardDataCached;
   ClipboardChunkAssemblyState m_clipboardChunkState;
+  std::deque<OutboundClipboardChunk> m_outboundClipboardQueue;
+  EventQueueTimer *m_clipboardDrainTimer = nullptr;
 };

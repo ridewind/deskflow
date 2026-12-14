@@ -10,6 +10,7 @@
 
 #include "common/Enums.h"
 #include "deskflow/ClipboardChunk.h"
+#include <deque>
 #include "deskflow/ClipboardTypes.h"
 #include "deskflow/KeyTypes.h"
 
@@ -142,6 +143,18 @@ private:
 
   MessageParser m_parser = &ServerProxy::parseHandshakeMessage;
   IEventQueue *m_events = nullptr;
+  struct OutboundClipboardChunk
+  {
+    ClipboardID id = 0;
+    uint32_t sequence = 0;
+    uint8_t mark = 0;
+    std::string data;
+  };
+  void stopClipboardDrainTimer();
+  void drainNextClipboardChunk();
+
   std::string m_clipboardDataCached;
   ClipboardChunkAssemblyState m_clipboardChunkState;
+  std::deque<OutboundClipboardChunk> m_outboundClipboardQueue;
+  EventQueueTimer *m_clipboardDrainTimer = nullptr;
 };

@@ -29,7 +29,33 @@ ClientProxy1_6::ClientProxy1_6(const std::string &name, deskflow::IStream *strea
 
 ClientProxy1_6::~ClientProxy1_6()
 {
+  stopClipboardDrainTimer();
+  m_outboundClipboardQueue.clear();
   m_events->removeHandler(EventTypes::ClipboardSending, this);
+}
+
+void ClientProxy1_6::stopClipboardDrainTimer()
+{
+  if (m_clipboardDrainTimer != nullptr) {
+    m_events->removeHandler(EventTypes::Timer, m_clipboardDrainTimer);
+    m_events->deleteTimer(m_clipboardDrainTimer);
+    m_clipboardDrainTimer = nullptr;
+  }
+}
+
+void ClientProxy1_6::drainNextClipboardChunk()
+{
+  if (m_outboundClipboardQueue.empty()) {
+    stopClipboardDrainTimer();
+    return;
+  }
+  OutboundClipboardChunk chunk = std::move(m_outboundClipboardQueue.front());
+  m_outboundClipboardQueue.pop_front();
+  ProtocolUtil::writef(getStream(), kMsgDClipboard, chunk.id, chunk.sequence, chunk.mark, &chunk.data);
+  resetHeartbeatTimer();
+  if (m_outboundClipboardQueue.empty()) {
+    stopClipboardDrainTimer();
+  }
 }
 
 void ClientProxy1_6::setClipboard(ClipboardID id, const IClipboard *clipboard)
@@ -42,10 +68,34 @@ void ClientProxy1_6::setClipboard(ClipboardID id, const IClipboard *clipboard)
 
     std::string data = m_clipboard[id].m_clipboard.marshall();
 
-    size_t size = data.size();
-    LOG_DEBUG("sending clipboard %d to \"%s\"", id, getName().c_str());
+    const size_t size = data.size();
+    LOG_DEBUG("sending clipboard %d to \"%s\" (size=%zu)", id, getName().c_str(), size);
 
-    StreamChunker::sendClipboard(data, size, id, 0, m_events, this);
+    static constexpr size_t kPacedChunkSize = 64 * 1024;
+    if (size <= kPacedChunkSize) {
+      StreamChunker::sendClipboard(data, size, id, 0, m_events, this);
+    } else {
+      // Pace large clipboard transfers (64KB / 4ms) so pointer/enter/leave events interleave with <5ms latency.
+      stopClipboardDrainTimer();
+      m_outboundClipboardQueue.clear();
+      m_outboundClipboardQueue.push_back(
+          OutboundClipboardChunk{id, 0, ChunkType::DataStart, std::to_string(size)}
+      );
+      for (size_t offset = 0; offset < size; offset += kPacedChunkSize) {
+        const size_t chunkLen = (size - offset) < kPacedChunkSize ? (size - offset) : kPacedChunkSize;
+        m_outboundClipboardQueue.push_back(
+            OutboundClipboardChunk{id, 0, ChunkType::DataChunk, data.substr(offset, chunkLen)}
+        );
+      }
+      m_outboundClipboardQueue.push_back(OutboundClipboardChunk{id, 0, ChunkType::DataEnd, {}});
+      drainNextClipboardChunk();
+      if (!m_outboundClipboardQueue.empty()) {
+        m_clipboardDrainTimer = m_events->newTimer(0.004, nullptr);
+        m_events->addHandler(EventTypes::Timer, m_clipboardDrainTimer, [this](const auto &) {
+          drainNextClipboardChunk();
+        });
+      }
+    }
   }
 }
 

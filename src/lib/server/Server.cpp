@@ -1413,8 +1413,11 @@ void Server::handleClipboardGrabbed(const Event &event, BaseClientProxy *grabber
   }
 
   if (grabber == m_primaryClient) {
-    // Push-on-Copy with 60ms debounce: coalesce multi-format writes and push to remote clients immediately
-    schedulePrimaryClipboardPush(info->m_id);
+    // Push-on-Copy with 60ms debounce for primary clipboard (id=0) only;
+    // skip pushing duplicate kClipboardSelection (id=1) so large images aren't sent twice or clobbered.
+    if (info->m_id == kClipboardClipboard) {
+      schedulePrimaryClipboardPush(info->m_id);
+    }
   } else {
     cancelPrimaryClipboardPush(info->m_id);
   }

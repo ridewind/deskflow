@@ -39,6 +39,8 @@ private:
   void reconnect(unsigned int timeout = 1000);
   void teardownAndReconnect();
   void cancelClipboardRetry() const;
+  void cancelClaimRetry() const;
+  void performClaimClipboard() const;
 
   static void handleSessionClosedCallback(XdpSession *session, gpointer data)
   {
@@ -75,6 +77,10 @@ private:
   std::atomic<bool> m_reconnectPending{false};
   mutable guint m_clipboardRetrySourceId = 0;
   mutable char **m_pendingRetryMimes = nullptr;
+  mutable std::atomic<bool> m_claimPending{false};
+  mutable std::atomic<bool> m_claimIdleQueued{false};
+  mutable guint m_claimRetrySourceId = 0;
+  mutable int m_claimRetryCount = 0;
 };
 
 } // namespace deskflow
